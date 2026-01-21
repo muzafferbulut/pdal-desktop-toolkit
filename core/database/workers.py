@@ -6,94 +6,128 @@ import numpy as np
 import pdal
 import json
 import math
+import os
+import uuid
 
 class DbWorkerSignals(QObject):
     finished = pyqtSignal(object)
     error = pyqtSignal(str)
     progress = pyqtSignal(int)
+    item_finished = pyqtSignal(str)
 
 
 class DbImportWorker(QThread):
 
     def __init__(
         self,
-        source_data,
+        files: list,
         conn_info,
         schema,
         table,
-        source_name,
-        is_array=False,
         srid=None,
     ):
         super().__init__()
-        self.source_data, self.conn_info, self.schema, self.table = (
-            source_data,
+        self.files = files
+        self.conn_info, self.schema, self.table = (
             conn_info,
             schema,
             table,
         )
-        self.source_name, self.is_array, self.srid = source_name, is_array, srid
+        self.srid = srid
         self.signals = DbWorkerSignals()
 
     def run(self):
-        try:
-            self.signals.progress.emit(-1)
-            target_srid = str(self.srid) if self.srid else "4326"
-            writer_config = {
-                "type": "writers.pgpointcloud",
-                "connection": f"host={self.conn_info['host']} port={self.conn_info['port']} dbname={self.conn_info['dbname']} user={self.conn_info['user']} password={self.conn_info['password']}",
-                "table": self.table,
-                "schema": self.schema,
-                "column": "patch",
-                "srid": target_srid,
-                "compression": "dimensional",
-                "overwrite": False,
-            }
-            chipper = {"type": "filters.chipper", "capacity": 1000}
+        total_files = len(self.files)
+        success_count = 0
+        
+        conn_str = f"host={self.conn_info['host']} port={self.conn_info['port']} dbname={self.conn_info['dbname']} user={self.conn_info['user']} password={self.conn_info['password']}"
+        url = f"postgresql://{self.conn_info['user']}:{self.conn_info['password']}@{self.conn_info['host']}:{self.conn_info['port']}/{self.conn_info['dbname']}"
 
-            if self.is_array:
-                pipeline_stages = [chipper, writer_config]
-                pipeline = pdal.Pipeline(
-                    json.dumps(pipeline_stages), [self.source_data]
-                )
-            else:
-                reader_config = {"type": "readers.las", "filename": self.source_data}
-                pipeline_stages = [reader_config, chipper, writer_config]
-                pipeline = pdal.Pipeline(json.dumps(pipeline_stages))
+        base_writer_config = {
+            "type": "writers.pgpointcloud",
+            "connection": conn_str,
+            "table": self.table,
+            "schema": self.schema,
+            "column": "patch",
+            "compression": "dimensional",
+            "overwrite": False,
+        }
+        chipper = {"type": "filters.chipper", "capacity": 1000}
 
-            count = pipeline.execute()
+        for i, file_path in enumerate(self.files):
+            source_name = os.path.basename(file_path)
+            
+            current_srid = self.srid
+            if not current_srid:
+                try:
+                    meta_pipeline = pdal.Pipeline(json.dumps([
+                        {"type": "readers.las", "filename": file_path, "count": 5}
+                    ]))
+                    meta_pipeline.execute()
+                    meta = meta_pipeline.metadata
+                    
+                    readers_meta = meta.get("metadata", {}).get("readers.las", {})
+                    wkt = readers_meta.get("srs", {}).get("wkt")
+                    if not wkt:
+                        wkt = readers_meta.get("spatialreference")
+                    
+                    if wkt:
+                        crs_info = GeoUtils.parse_crs_info(wkt)
+                        if crs_info.get("epsg"):
+                            current_srid = crs_info.get("epsg")
+                except Exception:
+                    pass
 
-            url = f"postgresql://{self.conn_info['user']}:{self.conn_info['password']}@{self.conn_info['host']}:{self.conn_info['port']}/{self.conn_info['dbname']}"
-            engine = create_engine(url)
-            with engine.connect() as conn:
-                conn.execute(
-                    text(
-                        f'UPDATE "{self.schema}"."{self.table}" SET source = :s WHERE source IS NULL'
-                    ),
-                    {"s": self.source_name},
-                )
+            try:
+                def create_pipeline(use_srid=True):
+                    w_conf = base_writer_config.copy()
+                    if use_srid and current_srid:
+                        w_conf["srid"] = str(current_srid)
+                    
+                    reader_config = {"type": "readers.las", "filename": file_path}
+                    pipeline_stages = [reader_config, chipper, w_conf]
+                    return pdal.Pipeline(json.dumps(pipeline_stages))
+                
+                try:
+                    pipeline = create_pipeline(use_srid=True)
+                    pipeline.execute()
+                except RuntimeError as e:
+                    err_msg = str(e).lower()
+                    if "pcid" in err_msg and "consistent" in err_msg:
+                        engine = create_engine(url)
+                        with engine.connect() as conn:
+                            conn.execute(text(f'ALTER TABLE "{self.schema}"."{self.table}" ALTER COLUMN patch TYPE public.pcpatch'))
+                            conn.commit()
+                        pipeline.execute()
+                    elif "pcid is zero" in err_msg:
+                        pipeline = create_pipeline(use_srid=False)
+                        pipeline.execute()
+                    else:
+                        raise e
 
-                res = conn.execute(
-                    text(
-                        f'SELECT pcid FROM "{self.schema}"."{self.table}" WHERE pcid IS NOT NULL LIMIT 1'
-                    )
-                ).fetchone()
-                if res:
-                    actual_pcid = res[0]
+                engine = create_engine(url)
+                with engine.connect() as conn:
                     conn.execute(
                         text(
-                            f'ALTER TABLE "{self.schema}"."{self.table}" ALTER COLUMN patch TYPE public.pcpatch({actual_pcid})'
-                        )
+                            f'UPDATE "{self.schema}"."{self.table}" SET source = :s WHERE source IS NULL'
+                        ),
+                        {"s": source_name},
                     )
-                conn.commit()
+                    
+                    conn.commit()
+                
+                success_count += 1
+                self.signals.item_finished.emit(file_path)
 
-            self.signals.progress.emit(100)
-            self.signals.finished.emit(
-                f"Successfully saved {count} points to database. (SRID: {target_srid})"
-            )
+            except Exception as e:
+                self.signals.error.emit(f"Error importing {source_name}: {str(e)}")
 
-        except Exception as e:
-            self.signals.error.emit(f"Database write error : {str(e)}")
+            progress = int(((i + 1) / total_files) * 100)
+            self.signals.progress.emit(progress)
+
+        self.signals.finished.emit(
+            f"Batch import completed. {success_count}/{total_files} files imported."
+        )
 
 
 class DbLoadWorker(QThread):
@@ -109,18 +143,29 @@ class DbLoadWorker(QThread):
         self.signals = DbWorkerSignals()
 
     def run(self):
+        temp_view_name = None
         try:
             self.signals.progress.emit(-1)
             url = f"postgresql://{self.conn_info['user']}:{self.conn_info['password']}@{self.conn_info['host']}:{self.conn_info['port']}/{self.conn_info['dbname']}"
             engine = create_engine(url)
             
             total_points = 0
+            detected_pcid = None
+
             with engine.connect() as conn:
                 where_sql = f"WHERE {self.where}" if self.where else ""
                 query = text(f'SELECT sum(PC_NumPoints(patch)) FROM "{self.schema}"."{self.table}" {where_sql}')
                 result = conn.execute(query).scalar()
                 if result:
                     total_points = int(result)
+                
+                try:
+                    pcid_q = text(f'SELECT pcid FROM "{self.schema}"."{self.table}" LIMIT 1')
+                    res = conn.execute(pcid_q).scalar()
+                    if res:
+                        detected_pcid = int(res)
+                except Exception:
+                    pass
 
             target_points = RenderUtils.MAX_VISIBLE_POINTS
             step = 1
@@ -131,10 +176,24 @@ class DbLoadWorker(QThread):
             if step < 1: 
                 step = 1
 
+            read_table = self.table
+
+            if detected_pcid:
+                temp_view_name = f"v_{uuid.uuid4().hex[:8]}"
+                create_view_sql = text(f"""
+                    CREATE OR REPLACE VIEW "{self.schema}"."{temp_view_name}" AS 
+                    SELECT patch::pcpatch({detected_pcid}) as patch 
+                    FROM "{self.schema}"."{self.table}"
+                """)
+                with engine.connect() as conn:
+                    conn.execute(create_view_sql)
+                    conn.commit()
+                read_table = temp_view_name
+
             config = {
                 "type": "readers.pgpointcloud",
                 "schema": self.schema,
-                "table": self.table,
+                "table": read_table,
                 "column": "patch",
                 "where": self.where,
                 "connection": f"host={self.conn_info['host']} port={self.conn_info['port']} dbname={self.conn_info['dbname']} user={self.conn_info['user']} password={self.conn_info['password']}",
@@ -223,6 +282,14 @@ class DbLoadWorker(QThread):
         except Exception as e:
             self.signals.progress.emit(0)
             self.signals.error.emit(str(e))
+        finally:
+            if temp_view_name:
+                try:
+                    with engine.connect() as conn:
+                        conn.execute(text(f'DROP VIEW IF EXISTS "{self.schema}"."{temp_view_name}"'))
+                        conn.commit()
+                except:
+                    pass
 
 
 class DbQueryWorker(QThread):

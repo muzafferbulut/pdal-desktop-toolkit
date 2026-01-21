@@ -99,3 +99,13 @@ class DbInspector:
         if res["status"] and not res["data"].empty:
             return int(res["data"].iloc[0]['srid'])
         return 4326
+
+    def drop_table(self, schema: str, table: str):
+        sql = f'DROP TABLE "{schema}"."{table}"'
+        try:
+            with self.engine.connect() as conn:
+                conn.execute(text(sql))
+                conn.commit()
+                return {"status": True}
+        except Exception as e:
+            return {"status": False, "error": str(e)}

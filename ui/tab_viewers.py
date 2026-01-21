@@ -18,10 +18,15 @@ import os
 
 class MapBridge(QObject):
     area_drawn = pyqtSignal(float, float, float, float)
+    wkt_drawn = pyqtSignal(str)
 
     @pyqtSlot(float, float, float, float)
     def areaSelected(self, minx, miny, maxx, maxy):
         self.area_drawn.emit(minx, miny, maxx, maxy)
+
+    @pyqtSlot(str)
+    def geometrySelected(self, wkt):
+        self.wkt_drawn.emit(wkt)
 
 
 class GISMapView(QWebEngineView):
