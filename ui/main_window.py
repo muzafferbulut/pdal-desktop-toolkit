@@ -113,6 +113,14 @@ class MainWindow(QMainWindow):
         self.action_export_layer.setStatusTip("Export selected layer to LAS/LAZ.")
         self.action_export_layer.triggered.connect(self._on_toolbar_export_layer)
 
+        self.action_section_view = QAction(
+            QIcon("ui/resources/icons/line.png"), "Profile Tool", self
+        )
+
+        self.action_section_view.setCheckable(True)
+        self.action_section_view.setStatusTip("Enable/Disable Section Clipping")
+        self.action_section_view.triggered.connect(self._on_toolbar_section)
+
         self.action_save_pipeline = QAction(
             QIcon("ui/resources/icons/save_pipeline.png"), "Save Pipeline...", self
         )
@@ -148,6 +156,7 @@ class MainWindow(QMainWindow):
         self.file_toolbar.addAction(self.action_save_metadata)
         self.file_toolbar.addSeparator()
         self.file_toolbar.addAction(self.action_batch_process)
+        self.file_toolbar.addAction(self.action_section_view)
 
         menu_bar = self.menuBar()
 
@@ -530,6 +539,8 @@ class MainWindow(QMainWindow):
         self.map_view = GISMapView()
         self.three_d_view = ThreeDView()
 
+        self.three_d_view.status_message_signal.connect(self.statusBar().showMessage)
+
         self.tab_widget.addTab(
             self.map_view, QIcon("ui/resources/icons/map_view.png"), "Map View"
         )
@@ -654,3 +665,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent):
         self.settings_manager.save_window_state(self)
         super().closeEvent(event)
+
+
+    def _on_toolbar_section(self, checked):
+        if self.tab_widget.currentWidget() != self.three_d_view:
+             self.tab_widget.setCurrentWidget(self.three_d_view)
+
+        self.three_d_view.toggle_profile_tool(checked)

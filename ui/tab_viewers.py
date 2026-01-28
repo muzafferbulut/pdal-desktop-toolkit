@@ -5,8 +5,10 @@ from PyQt5.QtCore import (
     QObject,
     pyqtSignal,
     QUrl,
+    Qt
 )
 from PyQt5.QtWidgets import QVBoxLayout, QFrame
+from ui.profile_dialog import ProfileDialog
 from core.render_utils import RenderUtils
 from pyvistaqt import QtInteractor
 from core.enums import Dimensions
@@ -17,6 +19,7 @@ import os
 
 
 class MapBridge(QObject):
+
     area_drawn = pyqtSignal(float, float, float, float)
     wkt_drawn = pyqtSignal(str)
 
@@ -98,6 +101,7 @@ class GISMapView(QWebEngineView):
 class ThreeDView(QFrame):
 
     right_click_signal = pyqtSignal()
+    status_message_signal = pyqtSignal(str, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -111,6 +115,7 @@ class ThreeDView(QFrame):
 
         self.layer_actors = {}
         self.current_mesh = None
+        self.profile_points = []
 
         self.plotter.set_background("#42535C", top="#BBE2F1")
         self.plotter.camera_position = "iso"
@@ -130,9 +135,14 @@ class ThreeDView(QFrame):
         if point_cloud is None:
             return
 
+        is_surface = False
         if render_mode == "surface":
-            point_cloud = point_cloud.delaunay_2d()
-            point_cloud = point_cloud.compute_normals(cell_normals=True, point_normals=True, auto_orient_normals=True)
+            try:
+                point_cloud = point_cloud.delaunay_2d()
+                point_cloud = point_cloud.compute_normals(cell_normals=True, point_normals=True, auto_orient_normals=True)
+                is_surface = True
+            except Exception as e:
+                print(f"Surface generation error: {e}")
 
         style_params = self._resolve_style_parameters(point_cloud, data_dict, color_by)
         scalars = style_params["scalars"]
@@ -148,7 +158,7 @@ class ThreeDView(QFrame):
             style_params, 
             clim, 
             reset_view,
-            render_mode
+            is_surface=is_surface
         )
 
     def _create_point_cloud(self, data_dict: dict) -> pv.PolyData:
@@ -246,7 +256,7 @@ class ThreeDView(QFrame):
         except:
             return None
 
-    def _add_mesh_to_scene(self, file_path, point_cloud, params, clim, reset_view, render_mode="points"):
+    def _add_mesh_to_scene(self, file_path, point_cloud, params, clim, reset_view, is_surface=False):
         scalar_bar_args = {
             "title": None,
             "vertical": True,
@@ -257,17 +267,15 @@ class ThreeDView(QFrame):
             "label_font_size": 11,
         }
 
-        is_surface = (render_mode == "surface")
-
         try:
             new_actor = self.plotter.add_mesh(
                 point_cloud,
                 scalars=params["scalars"],
                 rgba=params["rgb"],
-                render_points_as_spheres=False, 
-                point_size=1,
-                show_edges=False,  
-                lighting=(not is_surface), 
+                render_points_as_spheres=False,
+                point_size=1 if is_surface else 2,
+                show_edges=False,
+                lighting=(not is_surface),
                 cmap=params["cmap"] if not params["rgb"] else None,
                 name=file_path,
                 scalar_bar_args=scalar_bar_args if not params["rgb"] else None,
@@ -295,6 +303,128 @@ class ThreeDView(QFrame):
 
         except Exception as e:
             print(f"Render Error: {e}")
+
+    def toggle_profile_tool(self, enabled: bool):
+        self.profile_points = []
+        
+        if enabled:
+            self.setCursor(Qt.CrossCursor)
+            self.plotter.enable_point_picking(
+                callback=self._on_profile_pick,
+                show_message=False,
+                color='red',
+                point_size=10,
+                show_point=False, 
+            )
+            self.status_message_signal.emit("Profile Tool: Click to select Start Point.", 0)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+            self.plotter.disable_picking()
+            self.plotter.remove_actor("profile_line")
+            self.plotter.remove_actor("marker_start")
+            self.plotter.remove_actor("marker_end")
+            
+            self.status_message_signal.emit("Profile Tool disabled.", 3000)
+
+    def _on_profile_pick(self, point, *args):
+        """Kullanıcı bir noktaya tıkladığında çalışır."""
+        if point is None: 
+            return
+
+        if len(self.profile_points) == 0:
+            self.plotter.remove_actor("profile_line")
+            self.plotter.remove_actor("marker_start")
+            self.plotter.remove_actor("marker_end")
+
+        self.profile_points.append(point)
+        marker_name = "marker_start" if len(self.profile_points) == 1 else "marker_end"
+        self.plotter.add_mesh(
+            pv.PolyData(point),
+            color="red",
+            point_size=10,
+            render_points_as_spheres=True,
+            name=marker_name
+        )
+
+        if len(self.profile_points) == 1:
+            self.status_message_signal.emit("Start point selected. Now click End Point.", 0)
+            
+        elif len(self.profile_points) == 2:
+            p1 = np.array(self.profile_points[0])
+            p2 = np.array(self.profile_points[1])
+            
+            self._calculate_and_show_profile(p1, p2)
+            self.profile_points = []
+            self.status_message_signal.emit("Profile created. Ready for new selection.", 0)
+
+    def _calculate_and_show_profile(self, p1, p2):
+        if not self.current_mesh:
+            return
+
+        try:
+            valid_points = []
+
+            if self.current_mesh.n_cells > 0:
+                bounds = self.current_mesh.bounds
+                z_start = bounds[5] + (bounds[5] - bounds[4]) + 100
+                z_end = bounds[4] - 100
+                steps = 100
+                xs = np.linspace(p1[0], p2[0], steps)
+                ys = np.linspace(p1[1], p2[1], steps)
+                
+                for x, y in zip(xs, ys):
+                    start = [x, y, z_start]
+                    end = [x, y, z_end]
+                    pts, _ = self.current_mesh.ray_trace(start, end)
+                    if len(pts) > 0:
+                        valid_points.append(pts[0])
+            else:
+                steps = 100
+                ts = np.linspace(0, 1, steps)
+                valid_points = p1 + np.outer(ts, p2 - p1)
+                
+            if len(valid_points) < 2:
+                return
+
+            points_array = np.array(valid_points)
+            draped_line = pv.PolyData(points_array)
+            cells = np.full((len(points_array) - 1, 3), 2, dtype=np.int_)
+            cells[:, 1] = np.arange(0, len(points_array) - 1, dtype=np.int_)
+            cells[:, 2] = np.arange(1, len(points_array), dtype=np.int_)
+            draped_line.lines = cells
+
+            self.plotter.add_mesh(
+                draped_line, 
+                color="red", 
+                line_width=5, 
+                name="profile_line",
+                render_lines_as_tubes=True
+            )
+            diffs = np.diff(points_array, axis=0)
+            dists = np.linalg.norm(diffs, axis=1)
+            cum_dist = np.insert(np.cumsum(dists), 0, 0)
+            
+            x_data = cum_dist
+            y_data = points_array[:, 2]
+
+            p_start = points_array[0]
+            p_end = points_array[-1]
+            dx = p_end[0] - p_start[0]
+            dy = p_end[1] - p_start[1]
+            dz = p_end[2] - p_start[2]
+            
+            dist_2d = np.sqrt(dx**2 + dy**2)
+            dist_3d = np.sqrt(dx**2 + dy**2 + dz**2)
+            
+            slope_rad = np.arctan(dz / dist_2d) if dist_2d != 0 else 0
+            slope_deg = np.degrees(slope_rad)
+            slope_pct = (dz / dist_2d) * 100 if dist_2d != 0 else 0
+
+            dialog = ProfileDialog(dist_2d, dist_3d, slope_deg, slope_pct, x_data, y_data, self)
+            dialog.show()
+            
+        except Exception as e:
+            print(f"Profile Error: {e}")
 
     def zoom_to_mesh(self, file_path: str):
         if hasattr(self, "layer_actors") and file_path in self.layer_actors:
