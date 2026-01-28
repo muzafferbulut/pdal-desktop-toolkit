@@ -480,3 +480,35 @@ class ThreeDView(QFrame):
 
     def _on_right_click(self, obj, event):
         self.right_click_signal.emit()
+
+    def get_layer_bounds(self, file_path):
+        """Seçili katmanın sınırlarını (min/max x,y,z) döndürür."""
+        if file_path in self.layer_actors:
+            return self.layer_actors[file_path].GetBounds()
+        return None
+
+    def calculate_volume(self, file_path, base_z):
+        """Seçili mesh ile verilen taban kotu arasındaki hacmi hesaplar."""
+        if not self.current_mesh:
+            return None, None
+
+        try:
+            target_mesh = self.current_mesh
+            if target_mesh.n_cells == 0:
+                target_mesh = target_mesh.delaunay_2d()
+            
+            sized = target_mesh.compute_cell_sizes()
+            cell_areas = sized.cell_data["Area"]
+            
+            centers = target_mesh.cell_centers().points
+            avg_z = centers[:, 2]
+            volumes = (avg_z - base_z) * cell_areas
+            
+            total_volume = np.sum(volumes)
+            total_area = np.sum(cell_areas)
+            
+            return total_volume, total_area
+
+        except Exception as e:
+            print(f"Volume Error: {e}")
+            return None, None

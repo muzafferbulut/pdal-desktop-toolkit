@@ -28,6 +28,7 @@ from PyQt5.QtGui import QCloseEvent
 from core.logger import Logger
 from typing import Optional
 from PyQt5.QtCore import Qt, QTimer
+from ui.volume_dialog import VolumeDialog
 import os
 
 
@@ -109,6 +110,11 @@ class MainWindow(QMainWindow):
         self.action_export_layer = QAction(
             QIcon("ui/resources/icons/export.png"), "Export Layer", self
         )
+        self.action_volume_tool = QAction(
+        QIcon("ui/resources/icons/table.png"), "Calculate Volume", self 
+        )
+        self.action_volume_tool.setStatusTip("Calculate volume relative to a base height")
+        self.action_volume_tool.triggered.connect(self._on_toolbar_volume)
         self.action_export_layer.setShortcut("Ctrl+E")
         self.action_export_layer.setStatusTip("Export selected layer to LAS/LAZ.")
         self.action_export_layer.triggered.connect(self._on_toolbar_export_layer)
@@ -157,6 +163,7 @@ class MainWindow(QMainWindow):
         self.file_toolbar.addSeparator()
         self.file_toolbar.addAction(self.action_batch_process)
         self.file_toolbar.addAction(self.action_section_view)
+        self.file_toolbar.addAction(self.action_volume_tool)
 
         menu_bar = self.menuBar()
 
@@ -223,6 +230,37 @@ class MainWindow(QMainWindow):
         file_path = self._get_active_layer_path()
         if file_path:
             self._ask_save_full_metadata(file_path)
+
+    def _on_toolbar_volume(self):
+
+        if self.tab_widget.currentWidget() != self.three_d_view:
+            self.tab_widget.setCurrentWidget(self.three_d_view)
+
+        file_path = self._get_active_layer_path()
+        if not file_path:
+            QMessageBox.warning(self, "Warning", "Please select a layer first.")
+            return
+
+        bounds = self.three_d_view.get_layer_bounds(file_path)
+        if not bounds:
+            QMessageBox.warning(self, "Error", "Could not get layer bounds.")
+            return
+
+        min_z, max_z = bounds[4], bounds[5]
+
+        dialog = VolumeDialog(min_z, max_z, self)
+        if dialog.exec_():
+            base_z = dialog.get_base_height()
+            volume, area = self.three_d_view.calculate_volume(file_path, base_z)
+
+            if volume is not None:
+                QMessageBox.information(
+                    self, 
+                    "Volume Result", 
+                    f"<b>Reference Z:</b> {base_z:.2f} m<br>"
+                    f"<b>Projected Area:</b> {area:.2f} m²<br>"
+                    f"<b>Total Volume:</b> {volume:.2f} m³"
+                )
 
     def _ask_save_export(self, file_path: str):
         file_name = os.path.basename(file_path)
