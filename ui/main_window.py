@@ -395,8 +395,20 @@ class MainWindow(QMainWindow):
             self.logger.error(f"Render data ERROR: {sample_data.get('error')}")
             return
 
+        render_mode = "points"
+        context = self.controller.data_controller.get_layer(file_path)
+        if context:
+            for stage in context.stages:
+                if "delaunay" in stage.name.lower() and stage.is_active:
+                    render_mode = "surface"
+                    break
+
         self.three_d_view.render_point_cloud(
-            file_path, sample_data, color_by=style_name, reset_view=reset_view
+            file_path, 
+            sample_data, 
+            color_by=style_name, 
+            reset_view=reset_view,
+            render_mode=render_mode
         )
 
     def _handle_draw_bbox(self, bounds: dict):

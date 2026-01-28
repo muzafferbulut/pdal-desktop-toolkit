@@ -531,3 +531,19 @@ class EigenvaluesFilter(BaseTool):
             "type": "filters.eigenvalues",
             "knn": int(params.get("knn", 10)),
         }
+    
+
+@register_tool
+class DelaunayFilter(BaseTool):
+    name = "Delaunay (Surface)"
+    group = "Spatial Tools"
+    description = "Creates a triangulated surface (Mesh) from points using Delaunay 2D algorithm."
+    supports_batch = True
+
+    def get_default_params(self) -> Dict[str, Any]:
+        return {}
+
+    def build_config(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "type": "filters.delaunay"
+        }

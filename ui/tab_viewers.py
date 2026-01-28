@@ -124,10 +124,15 @@ class ThreeDView(QFrame):
         data_dict: dict,
         color_by: str = "Elevation",
         reset_view: bool = True,
+        render_mode: str = "points"
     ):
         point_cloud = self._create_point_cloud(data_dict)
         if point_cloud is None:
             return
+
+        if render_mode == "surface":
+            point_cloud = point_cloud.delaunay_2d()
+            point_cloud = point_cloud.compute_normals(cell_normals=True, point_normals=True, auto_orient_normals=True)
 
         style_params = self._resolve_style_parameters(point_cloud, data_dict, color_by)
         scalars = style_params["scalars"]
@@ -142,7 +147,8 @@ class ThreeDView(QFrame):
             point_cloud, 
             style_params, 
             clim, 
-            reset_view
+            reset_view,
+            render_mode
         )
 
     def _create_point_cloud(self, data_dict: dict) -> pv.PolyData:
@@ -240,7 +246,7 @@ class ThreeDView(QFrame):
         except:
             return None
 
-    def _add_mesh_to_scene(self, file_path, point_cloud, params, clim, reset_view):
+    def _add_mesh_to_scene(self, file_path, point_cloud, params, clim, reset_view, render_mode="points"):
         scalar_bar_args = {
             "title": None,
             "vertical": True,
@@ -251,13 +257,17 @@ class ThreeDView(QFrame):
             "label_font_size": 11,
         }
 
+        is_surface = (render_mode == "surface")
+
         try:
             new_actor = self.plotter.add_mesh(
                 point_cloud,
                 scalars=params["scalars"],
                 rgba=params["rgb"],
-                render_points_as_spheres=False,
+                render_points_as_spheres=False, 
                 point_size=1,
+                show_edges=False,  
+                lighting=(not is_surface), 
                 cmap=params["cmap"] if not params["rgb"] else None,
                 name=file_path,
                 scalar_bar_args=scalar_bar_args if not params["rgb"] else None,
