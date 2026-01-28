@@ -91,18 +91,51 @@
           new L.Draw.Rectangle(map).enable();
       };
 
+      window.startDrawPolygonJS = function() {
+          new L.Draw.Polygon(map, {
+              allowIntersection: false,
+              showArea: true
+          }).enable();
+      };
+
+      window.startDrawLineJS = function() {
+          new L.Draw.Polyline(map, {
+              shapeOptions: { color: '#f357a1', weight: 4 }
+          }).enable();
+      };
+
       map.on(L.Draw.Event.CREATED, function (e) {
+          var type = e.layerType;
           var layer = e.layer;
           drawnItems.clearLayers(); 
           drawnItems.addLayer(layer);
-          var b = layer.getBounds();
           
-          if (window.pyBridge) {
-              window.pyBridge.areaSelected(
-                  b.getWest(), b.getSouth(), b.getEast(), b.getNorth()
-              );
+          if (type === 'rectangle') {
+              var b = layer.getBounds();
+              if (window.pyBridge) {
+                  window.pyBridge.areaSelected(
+                      b.getWest(), b.getSouth(), b.getEast(), b.getNorth()
+                  );
+              }
+          } else {
+              var geojson = layer.toGeoJSON();
+              var wkt = toWKT(geojson.geometry);
+              if (window.pyBridge && window.pyBridge.geometrySelected) {
+                  window.pyBridge.geometrySelected(wkt);
+              }
           }
       });
+
+      function toWKT(geometry) {
+          if (geometry.type === 'Polygon') {
+              var coords = geometry.coordinates[0].map(function(p) { return p[0] + ' ' + p[1]; });
+              return 'POLYGON((' + coords.join(', ') + '))';
+          } else if (geometry.type === 'LineString') {
+              var coords = geometry.coordinates.map(function(p) { return p[0] + ' ' + p[1]; });
+              return 'LINESTRING(' + coords.join(', ') + ')';
+          }
+          return '';
+      }
 
       window.setMapTileLayer = function (style) {
         map.removeLayer(currentLayer);

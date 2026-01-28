@@ -705,12 +705,10 @@ class DbManagerDialog(QDialog):
                 QMessageBox.critical(self, "Error", result.get("error"))
 
     def _show_table_extent(self, conn_info, schema, table):
-        self.data_controller.logger.info(f"Starting extent calculation for table: {schema}.{table}")
         insp = DbInspector(conn_info)
         
         try:
             table_srid = insp.get_table_srid(schema, table)
-            self.data_controller.logger.info(f"Retrieved SRID from DB: {table_srid}")
             if not table_srid or int(table_srid) == 0:
                 self.data_controller.logger.warning("SRID is invalid (0 or None). Forcing 4326.")
                 table_srid = 4326
@@ -732,9 +730,7 @@ class DbManagerDialog(QDialog):
         FROM extents
         WHERE geom IS NOT NULL
         """
-        
-        self.data_controller.logger.info(f"Executing Extent SQL:\n{sql}")
-        
+
         self.lbl_query_status.setText("Calculating extent...")
         self.w = DbQueryWorker(insp, sql)
         self.w.finished_success.connect(self._on_extent_success)
@@ -745,9 +741,7 @@ class DbManagerDialog(QDialog):
         self.data_controller.logger.error(f"Extent calculation failed: {error_message}")
         QMessageBox.critical(self, "Error", error_message)
 
-    def _on_extent_success(self, df):
-        self.data_controller.logger.info(f"Extent query finished. Found {len(df)} rows.")
-            
+    def _on_extent_success(self, df):          
         self.query_map_view.clear_bbox()
         
         count = 0
@@ -756,9 +750,7 @@ class DbManagerDialog(QDialog):
         for index, row in df.iterrows():
             source = str(row[0]) if row[0] else "Unknown"
             minx, miny, maxx, maxy = row[1], row[2], row[3], row[4]
-            
-            self.data_controller.logger.info(f"Source: {source} -> BBox: [{minx}, {miny}, {maxx}, {maxy}]")
-            
+                        
             if total_minx is None or minx < total_minx: total_minx = minx
             if total_miny is None or miny < total_miny: total_miny = miny
             if total_maxx is None or maxx > total_maxx: total_maxx = maxx
