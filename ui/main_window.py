@@ -29,6 +29,7 @@ from core.logger import Logger
 from typing import Optional
 from PyQt5.QtCore import Qt, QTimer
 from ui.volume_dialog import VolumeDialog
+from ui.contour_dialog import ContourDialog
 import os
 
 
@@ -143,6 +144,12 @@ class MainWindow(QMainWindow):
         self.action_batch_process = QAction(
             QIcon("ui/resources/icons/batch.png"), "Batch Process", self
         )
+
+        self.action_contour = QAction(
+        QIcon("ui/resources/icons/polygon.png"), "Contour Lines", self 
+        )
+        self.action_contour.setStatusTip("Generate contour lines (isohypses)")
+        self.action_contour.triggered.connect(self._on_toolbar_contour)
         self.action_batch_process.setStatusTip("Run multiple tools in sequence.")
         self.action_batch_process.triggered.connect(self._open_batch_dialog)
 
@@ -164,6 +171,7 @@ class MainWindow(QMainWindow):
         self.file_toolbar.addAction(self.action_batch_process)
         self.file_toolbar.addAction(self.action_section_view)
         self.file_toolbar.addAction(self.action_volume_tool)
+        self.file_toolbar.addAction(self.action_contour)
 
         menu_bar = self.menuBar()
 
@@ -710,3 +718,23 @@ class MainWindow(QMainWindow):
              self.tab_widget.setCurrentWidget(self.three_d_view)
 
         self.three_d_view.toggle_profile_tool(checked)
+
+    def _on_toolbar_contour(self):
+        if self.tab_widget.currentWidget() != self.three_d_view:
+            self.tab_widget.setCurrentWidget(self.three_d_view)
+
+        file_path = self._get_active_layer_path()
+        if not file_path:
+            QMessageBox.warning(self, "Warning", "Please select a layer first.")
+            return
+
+        bounds = self.three_d_view.get_layer_bounds(file_path)
+        if not bounds: return
+
+        min_z, max_z = bounds[4], bounds[5]
+
+        dialog = ContourDialog(min_z, max_z, self)
+        if dialog.exec_():
+            interval, start_z = dialog.get_params()
+            # İşlemi başlat
+            self.three_d_view.generate_contours(file_path, interval, start_z)

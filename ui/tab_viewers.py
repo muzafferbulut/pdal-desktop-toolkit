@@ -512,3 +512,49 @@ class ThreeDView(QFrame):
         except Exception as e:
             print(f"Volume Error: {e}")
             return None, None
+        
+    def generate_contours(self, file_path, interval, start_z):
+        """Seçili katman üzerinde eş yükselti eğrileri oluşturur."""
+        if not self.current_mesh:
+            return
+
+        try:
+            # 1. Mesh Hazırlığı (Nokta ise Yüzey yap)
+            target_mesh = self.current_mesh
+            if target_mesh.n_cells == 0:
+                print("Generating temporary surface for contours...")
+                target_mesh = target_mesh.delaunay_2d()
+
+            # 2. Kotları Hesapla (Range)
+            z_min, z_max = target_mesh.bounds[4], target_mesh.bounds[5]
+            
+            # Kullanıcının verdiği start_z'den başla, tepeye kadar interval ile git
+            # np.arange(başlangıç, bitiş, adım)
+            iso_values = np.arange(start_z, z_max, interval)
+            
+            if len(iso_values) == 0:
+                print("No contour levels within range.")
+                return
+
+            # 3. Eğrileri Oluştur (Contour Filter)
+            contours = target_mesh.contour(isosurfaces=iso_values, scalars="Elevation")
+            
+            # 4. Sahneye Ekle
+            # Mevcut contours varsa sil (Temiz çalışalım)
+            contour_actor_name = f"{file_path}_contours"
+            self.plotter.remove_actor(contour_actor_name)
+            
+            self.plotter.add_mesh(
+                contours,
+                color="white",       # Çizgiler beyaz olsun (koyu temada iyi durur)
+                line_width=2,        # Çizgi kalınlığı
+                name=contour_actor_name,
+                render_lines_as_tubes=True # Daha belirgin olması için
+            )
+            
+            # Bilgi ver (Status bar için sinyal gönderiyoruz)
+            self.status_message_signal.emit(f"Generated {len(iso_values)} contour lines.", 3000)
+            self.plotter.render()
+            
+        except Exception as e:
+            print(f"Contour Error: {e}")
