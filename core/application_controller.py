@@ -95,8 +95,8 @@ class ApplicationController(QObject):
     def start_file_loading(self, file_path: str):
         self.data_controller.load_file(file_path)
 
-    def start_merge_process(self, file_paths: list):
-        self.data_controller.merge_layers(file_paths)
+    def start_merge_process(self, file_paths: list, output_name: str):
+        self.data_controller.merge_layers(file_paths, output_name=output_name)
 
     def handle_remove_layer(self, file_path: str):
         self.data_controller.remove_layer(file_path)

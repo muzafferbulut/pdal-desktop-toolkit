@@ -1,4 +1,4 @@
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Union
 from dataclasses import dataclass
 import numpy as np
 
@@ -26,12 +26,13 @@ class LayerContext:
         file_path: str,
         initial_metadata: Dict,
         full_metadata: Dict = None,
-        reader_config: Dict = None,
+        reader_config: Union[Dict, List] = None, # Tip tanımını güncelledik
     ):
         self.file_path = file_path
         self.metadata = initial_metadata
         self.full_metadata = full_metadata
 
+        # Eğer dışarıdan bir config gelmişse onu kullan, yoksa varsayılan reader
         self.reader_config = reader_config or {
             "type": "readers.las",
             "filename": self.file_path,
@@ -64,7 +65,10 @@ class LayerContext:
                         break
 
     def get_full_pipeline_json(self) -> List[Dict[str, Any]]:
-        pipeline = [self.reader_config]
+        if isinstance(self.reader_config, list):
+            pipeline = self.reader_config.copy()
+        else:
+            pipeline = [self.reader_config]
 
         for stage in self.stages:
             if stage.is_active:

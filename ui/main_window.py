@@ -112,7 +112,7 @@ class MainWindow(QMainWindow):
             QIcon("ui/resources/icons/export.png"), "Export Layer", self
         )
         self.action_volume_tool = QAction(
-        QIcon("ui/resources/icons/table.png"), "Calculate Volume", self 
+        QIcon("ui/resources/icons/volume.png"), "Calculate Volume", self 
         )
         self.action_volume_tool.setStatusTip("Calculate volume relative to a base height")
         self.action_volume_tool.triggered.connect(self._on_toolbar_volume)
@@ -121,7 +121,7 @@ class MainWindow(QMainWindow):
         self.action_export_layer.triggered.connect(self._on_toolbar_export_layer)
 
         self.action_section_view = QAction(
-            QIcon("ui/resources/icons/line.png"), "Profile Tool", self
+            QIcon("ui/resources/icons/profile_tool.png"), "Profile Tool", self
         )
 
         self.action_section_view.setCheckable(True)
@@ -146,7 +146,7 @@ class MainWindow(QMainWindow):
         )
 
         self.action_contour = QAction(
-        QIcon("ui/resources/icons/polygon.png"), "Contour Lines", self 
+        QIcon("ui/resources/icons/contour.png"), "Contour Lines", self 
         )
         self.action_contour.setStatusTip("Generate contour lines (isohypses)")
         self.action_contour.triggered.connect(self._on_toolbar_contour)
@@ -388,7 +388,7 @@ class MainWindow(QMainWindow):
             self._on_toolbar_crop()
             return
 
-        if tool_name == "Merge":
+        if tool_name == "Merge Layers":
             self._on_toolbar_merge()
             return
 
@@ -655,13 +655,16 @@ class MainWindow(QMainWindow):
 
         if len(layers) < 2:
             self.logger.warning("Not enough layers to merge. Load at least 2 files.")
+            QMessageBox.warning(self, "Uyarı", "Birleştirme işlemi için en az 2 katman yüklenmiş olmalıdır.")
             return
 
         dialog = MergeDialog(layers, self)
         if dialog.exec_():
             selected_files = dialog.get_files()
+            output_name = dialog.get_output_name()
+            
             self.progressBar.show()
-            self.controller.start_merge_process(selected_files)
+            self.controller.start_merge_process(selected_files, output_name)
 
     def _on_toolbar_model(self):
         file_path = self._get_active_layer_path()
