@@ -64,9 +64,17 @@ class DataController(QObject):
         self.reader_thread.finished.connect(self.reader_thread.deleteLater)
         self.reader_thread.start()
 
-    def _on_load_finished(self, file_path: str, bounds: dict, full_meta: dict, summary_meta: dict, sample_data: dict):
+    def _on_load_finished(self, file_path: str, bounds: dict, full_meta: dict, summary_meta: dict, sample_data: dict, reader_config: Optional[List] = None):
         file_name = os.path.basename(file_path)
-        context = LayerContext(file_path, summary_meta, full_meta)
+        
+        # reader_config parametresini LayerContext'e iletiyoruz
+        context = LayerContext(
+            file_path, 
+            summary_meta, 
+            full_meta, 
+            reader_config=reader_config 
+        )
+        
         context.current_render_data = sample_data
         context.bounds = bounds
         self._data_cache[file_path] = context
@@ -192,8 +200,9 @@ class DataController(QObject):
         self.progress_update.emit(100)
 
     def merge_layers(self, file_paths: List[str], output_name="Merged"):
-        if not file_paths: return
-        self.status_message.emit(f"Merging {len(file_paths)} layers...", 0)
+        if not file_paths: 
+            return
+        self.status_message.emit(f"{len(file_paths)} katman birleştiriliyor...", 0)
         self.progress_update.emit(-1)
 
         self.merge_thread = QThread()
