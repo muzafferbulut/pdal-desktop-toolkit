@@ -3,6 +3,10 @@ __pycache__/
 *.py[codz]
 *$py.class
 
+data.laz
+output.laz
+analysis_report.json
+
 # C extensions
 *.so
 app.db

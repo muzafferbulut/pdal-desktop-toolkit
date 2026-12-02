@@ -1,0 +1,45 @@
+{
+  "tiling": {
+    "enabled": true,
+    "tile_size": 50,
+    "buffer": 10,
+    "max_points_per_tile": 2000000,
+    "min_tile_size": 5,
+    "max_tiles_per_pass": 150,
+    "merge_batch_size": 150,
+    "auto_stream": true,
+    "max_workers": 1,
+    "tile_compression": false,
+    "on_tile_error": "fail",
+    "temp_dir": null,
+    "keep_temp": false
+  },
+  "analysis": {
+    "enabled": true,
+    "report_file": "analysis_report.json",
+    "dimensions": null,
+    "count": "Classification"
+  },
+  "pipeline": [
+    {
+      "type": "readers.las",
+      "filename": "data.laz"
+    },
+    {
+      "type": "filters.smrf",
+      "cell": 0.5,
+      "slope": 0.2,
+      "threshold": 0.15,
+      "window": 18.0
+    },
+    {
+      "type": "filters.range",
+      "limits": "Classification[2:2]"
+    },
+    {
+      "type": "writers.las",
+      "filename": "output.laz",
+      "compression": true
+    }
+  ]
+}
