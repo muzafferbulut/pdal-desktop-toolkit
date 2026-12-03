@@ -1,177 +1,215 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
   <head>
+    <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css"/>
-    
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline' qrc:; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com https://server.arcgisonline.com; connect-src 'self' qrc:;"
+    />
+    <link rel="stylesheet" href="vendor/leaflet/leaflet.css" />
+    <link rel="stylesheet" href="vendor/leaflet-draw/leaflet.draw.css" />
+
+    <script src="vendor/leaflet/leaflet.js"></script>
+    <script src="vendor/leaflet-draw/leaflet.draw.js"></script>
     <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
-    
+
     <style>
-          html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
-          #mapid { height: 100vh; width: 100%; }
-          .leaflet-control-layers {
-            background: rgba(255, 255, 255, 0.8) !important;
-            backdrop-filter: blur(10px);
-            border: none !important;
-            border-radius: 12px !important;
-            box-shadow: 0 8px 32px rgba(0,0,0,0.15) !important;
-            font-family: 'Segoe UI', sans-serif;
-            padding: 5px !important;
-            transition: all 0.3s ease;
-          }
-          .leaflet-control-layers-expanded {
-            padding: 12px !important;
-            color: #333;
-          }
-          .leaflet-control-layers-base label {
-            padding: 6px 8px;
-            margin: 2px 0;
-            border-radius: 6px;
-            transition: background 0.2s;
-            cursor: pointer;
-            font-size: 13px;
-            display: block;
-          }
-          .leaflet-control-layers-base label:hover {
-            background: rgba(0, 0, 0, 0.05);
-          }
-          .leaflet-control-layers-base input {
-            margin-right: 10px;
-          }
-          .leaflet-control-layers-toggle {
-          background-image: url('icons/layers.png') !important;
-          background-size: 26px 26px !important;
-          background-position: center;
-          width: 32px !important;
-          height: 32px !important;
-          background-repeat: no-repeat;
-          }
-        </style>
+      html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
+      #mapid { height: 100vh; width: 100%; }
+      .leaflet-control-layers {
+        background: rgba(255, 255, 255, 0.85) !important;
+        backdrop-filter: blur(10px);
+        border: none !important;
+        border-radius: 12px !important;
+        box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15) !important;
+        font-family: 'Segoe UI', sans-serif;
+        padding: 5px !important;
+        transition: all 0.3s ease;
+      }
+      .leaflet-control-layers-expanded {
+        padding: 12px !important;
+        color: #333;
+      }
+      .leaflet-control-layers-base label {
+        padding: 6px 8px;
+        margin: 2px 0;
+        border-radius: 6px;
+        transition: background 0.2s;
+        cursor: pointer;
+        font-size: 13px;
+        display: block;
+      }
+      .leaflet-control-layers-base label:hover {
+        background: rgba(0, 0, 0, 0.05);
+      }
+      .leaflet-control-layers-base input {
+        margin-right: 10px;
+      }
+      .leaflet-control-layers-toggle {
+        background-image: url('icons/layers.png') !important;
+        background-size: 26px 26px !important;
+        background-position: center;
+        width: 32px !important;
+        height: 32px !important;
+        background-repeat: no-repeat;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+    </style>
   </head>
   <body>
     <div id="mapid"></div>
     <script>
-      var osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        maxZoom: 19, attribution: '© OSM'
-      });
+      (function () {
+        "use strict";
 
-      var dark = L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-        maxZoom: 19, attribution: '© CARTO'
-      });
+        var pyBridge = null;
 
-      var satellite = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
-        maxZoom: 19, attribution: '© Esri'
-      });
+        var osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          maxZoom: 19,
+          attribution: "© OSM"
+        });
 
-      var map = L.map("mapid", {
-        center: [39, 35],
-        zoom: 5,
-        layers: [osm]
-      });
+        var dark = L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+          maxZoom: 19,
+          attribution: "© CARTO"
+        });
 
-      var currentLayer = osm;
-      var bboxes = {};
-      var drawnItems = new L.FeatureGroup().addTo(map);
+        var satellite = L.tileLayer(
+          "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+          { maxZoom: 19, attribution: "© Esri" }
+        );
 
-      var baseMaps = {
-        "OpenStreetMap": osm,
-        "Carto Dark": dark,
-        "Esri Satellite": satellite
-      };
-      L.control.layers(baseMaps).addTo(map);
+        var map = L.map("mapid", {
+          center: [39, 35],
+          zoom: 5,
+          layers: [osm]
+        });
 
-      new QWebChannel(qt.webChannelTransport, function(channel) {
-          window.pyBridge = channel.objects.handler;
-      });
+        var currentLayer = osm;
+        var bboxes = {};
+        var drawnItems = new L.FeatureGroup().addTo(map);
 
-      window.startDrawingJS = function() {
-          new L.Draw.Rectangle(map).enable();
-      };
+        var baseMaps = {
+          "OpenStreetMap": osm,
+          "Carto Dark": dark,
+          "Esri Satellite": satellite
+        };
+        L.control.layers(baseMaps).addTo(map);
 
-      window.startDrawPolygonJS = function() {
-          new L.Draw.Polygon(map, {
-              allowIntersection: false,
-              showArea: true
-          }).enable();
-      };
+        if (typeof QWebChannel !== "undefined" && typeof qt !== "undefined" && qt.webChannelTransport) {
+          new QWebChannel(qt.webChannelTransport, function (channel) {
+            pyBridge = channel.objects.handler;
+          });
+        }
 
-      window.startDrawLineJS = function() {
-          new L.Draw.Polyline(map, {
-              shapeOptions: { color: '#f357a1', weight: 4 }
-          }).enable();
-      };
+        function toWKT(geometry) {
+          if (geometry.type === "Polygon") {
+            var coords = geometry.coordinates[0].map(function (p) {
+              return p[0] + " " + p[1];
+            });
+            return "POLYGON((" + coords.join(", ") + "))";
+          } else if (geometry.type === "LineString") {
+            var lineCoords = geometry.coordinates.map(function (p) {
+              return p[0] + " " + p[1];
+            });
+            return "LINESTRING(" + lineCoords.join(", ") + ")";
+          }
+          return "";
+        }
 
-      map.on(L.Draw.Event.CREATED, function (e) {
+        map.on(L.Draw.Event.CREATED, function (e) {
           var type = e.layerType;
           var layer = e.layer;
-          drawnItems.clearLayers(); 
-          drawnItems.addLayer(layer);
-          
-          if (type === 'rectangle') {
-              var b = layer.getBounds();
-              if (window.pyBridge) {
-                  window.pyBridge.areaSelected(
-                      b.getWest(), b.getSouth(), b.getEast(), b.getNorth()
-                  );
-              }
-          } else {
-              var geojson = layer.toGeoJSON();
-              var wkt = toWKT(geojson.geometry);
-              if (window.pyBridge && window.pyBridge.geometrySelected) {
-                  window.pyBridge.geometrySelected(wkt);
-              }
-          }
-      });
-
-      function toWKT(geometry) {
-          if (geometry.type === 'Polygon') {
-              var coords = geometry.coordinates[0].map(function(p) { return p[0] + ' ' + p[1]; });
-              return 'POLYGON((' + coords.join(', ') + '))';
-          } else if (geometry.type === 'LineString') {
-              var coords = geometry.coordinates.map(function(p) { return p[0] + ' ' + p[1]; });
-              return 'LINESTRING(' + coords.join(', ') + ')';
-          }
-          return '';
-      }
-
-      window.setMapTileLayer = function (style) {
-        map.removeLayer(currentLayer);
-        if (style === "carto_dark") currentLayer = dark;
-        else if (style === "esri_satellite") currentLayer = satellite;
-        else currentLayer = osm;
-        currentLayer.addTo(map);
-      };
-
-      window.drawBBoxJS = function (layerId, minx, miny, maxx, maxy) {
-        if (bboxes[layerId]) map.removeLayer(bboxes[layerId]);
-        var bounds = L.latLngBounds([[miny, minx], [maxy, maxx]]);
-        var rect = L.rectangle(bounds, {
-          color: "#ff7800", weight: 2, fillOpacity: 0.1, dashArray: "5, 5"
-        }).addTo(map);
-        bboxes[layerId] = rect;
-        map.fitBounds(bounds, { padding: [20, 20] });
-      };
-
-      window.clearBBoxJS = function (layerId) {
-        if (layerId) {
-          if (bboxes[layerId]) { map.removeLayer(bboxes[layerId]); delete bboxes[layerId]; }
-        } else {
-          for (var id in bboxes) { map.removeLayer(bboxes[id]); }
-          bboxes = {};
-        }
-      };
-
-      window.clearDrawingsJS = function() {
           drawnItems.clearLayers();
-      };
+          drawnItems.addLayer(layer);
 
-      window.zoomOnlyJS = function (minx, miny, maxx, maxy) {
-        var bounds = L.latLngBounds([[miny, minx], [maxy, maxx]]);
-        map.fitBounds(bounds, { padding: [20, 20] });
-      };
+          if (!pyBridge) {
+            return;
+          }
+
+          if (type === "rectangle") {
+            var b = layer.getBounds();
+            if (pyBridge.areaSelected) {
+              pyBridge.areaSelected(b.getWest(), b.getSouth(), b.getEast(), b.getNorth());
+            }
+          } else {
+            var geojson = layer.toGeoJSON();
+            var wkt = toWKT(geojson.geometry);
+            if (pyBridge.geometrySelected && wkt) {
+              pyBridge.geometrySelected(wkt);
+            }
+          }
+        });
+
+        window.startDrawingJS = function () {
+          new L.Draw.Rectangle(map).enable();
+        };
+
+        window.startDrawPolygonJS = function () {
+          new L.Draw.Polygon(map, {
+            allowIntersection: false,
+            showArea: true
+          }).enable();
+        };
+
+        window.startDrawLineJS = function () {
+          new L.Draw.Polyline(map, {
+            shapeOptions: { color: "#f357a1", weight: 4 }
+          }).enable();
+        };
+
+        window.setMapTileLayer = function (style) {
+          map.removeLayer(currentLayer);
+          if (style === "carto_dark") currentLayer = dark;
+          else if (style === "esri_satellite") currentLayer = satellite;
+          else currentLayer = osm;
+          currentLayer.addTo(map);
+        };
+
+        window.drawBBoxJS = function (layerId, minx, miny, maxx, maxy) {
+          if (bboxes[layerId]) map.removeLayer(bboxes[layerId]);
+          var bounds = L.latLngBounds([[miny, minx], [maxy, maxx]]);
+          var rect = L.rectangle(bounds, {
+            color: "#ff7800",
+            weight: 2,
+            fillOpacity: 0.1,
+            dashArray: "5, 5"
+          }).addTo(map);
+          bboxes[layerId] = rect;
+          map.fitBounds(bounds, { padding: [20, 20] });
+        };
+
+        window.clearBBoxJS = function (layerId) {
+          if (layerId) {
+            if (bboxes[layerId]) {
+              map.removeLayer(bboxes[layerId]);
+              delete bboxes[layerId];
+            }
+          } else {
+            for (var id in bboxes) {
+              if (Object.prototype.hasOwnProperty.call(bboxes, id)) {
+                map.removeLayer(bboxes[id]);
+              }
+            }
+            bboxes = {};
+          }
+        };
+
+        window.clearDrawingsJS = function () {
+          drawnItems.clearLayers();
+        };
+
+        window.zoomOnlyJS = function (minx, miny, maxx, maxy) {
+          var bounds = L.latLngBounds([[miny, minx], [maxy, maxx]]);
+          map.fitBounds(bounds, { padding: [20, 20] });
+        };
+      })();
     </script>
   </body>
 </html>
