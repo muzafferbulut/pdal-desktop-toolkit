@@ -93,7 +93,7 @@
     "synthetic_class": 2
   },
   "analysis": {
-    "enabled": true,
+    "enabled": false,
     "report_file": "analysis_report.json",
     "dimensions": null,
     "count": "Classification,Synthetic"
