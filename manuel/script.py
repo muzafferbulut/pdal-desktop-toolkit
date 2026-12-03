@@ -1,7 +1,7 @@
 """Memory-safe, JSON-driven PDAL pipeline runner for large point clouds.
 
-All processing stages, metrics/filters, tiling limits, and analysis options
-are configured solely in ``pipeline.json`` (or a JSON path passed via CLI).
+All processing stages, metrics/filters, tiling limits, gap-filling, and analysis
+options are configured solely in ``pipeline.json`` (or a JSON path passed via CLI).
 """
 
 from __future__ import annotations
@@ -28,9 +28,6 @@ CONFIG_FILE = Path(__file__).with_name("pipeline.json")
 INTERNAL_CORE_DIM = "PdalTileCoreFlag"
 
 # Stages guaranteed to run in O(1) constant RAM under PDAL --stream mode.
-# Note: Filters like filters.voxeldownsize or writers.gdal are streamable in PDAL,
-# but hold spatial hash tables / raster grids in RAM and can still OOM on huge files
-# unless managed carefully, so they are intentionally excluded from auto_stream.
 STRICT_O1_STREAMABLE_STAGES = {
     # Readers
     "readers.las",
@@ -170,6 +167,86 @@ DEFAULT_ANALYSIS: Dict[str, Any] = {
     "dimensions": None,  # None or "" -> all dimensions (including computed metrics)
     "count": "Classification",
     "enumerate": None,
+}
+
+DEFAULT_GAP_FILL: Dict[str, Any] = {
+    "enabled": False,
+    "grid_resolution": 0.08,
+    "tin_resolution": 0.20,
+    "min_gap_distance": 0.30,
+    "max_gap_distance": 5.0,
+    "max_triangle_edge": 11.0,
+    "max_triangle_slope": 0.28,
+    "max_triangle_z_span": 0.80,
+    "jitter_ratio": 0.22,
+    "rgb_k_neighbors": 6,
+    "ground_class": 2,
+    "synthetic_class": 2,
+}
+
+DEFAULT_ROAD_CLEANUP: Dict[str, Any] = {
+    "enabled": False,
+    "ground_class": 2,
+    "voxel_outlier": {
+        "enabled": True,
+        "voxel_size": 0.45,
+        "min_neighbors": 5,
+    },
+    "multipath": {
+        "enabled": True,
+        "grid_resolution": 0.50,
+        "column_drop_threshold": 0.25,
+        "column_min_points": 8,
+        "pocket_drop_threshold": 0.30,
+        "pocket_max_area": 15.0,
+    },
+    "vehicle_removal": {
+        "enabled": True,
+        "use_temporal": True,
+        "temporal_cell_size": 0.40,
+        "temporal_min_gap_seconds": 10.0,
+        "temporal_min_hag": 0.35,
+        "voxel_size": 0.30,
+        "upper_min_hag": 0.95,
+        "min_height": 1.05,
+        "max_height": 4.30,
+        "max_base_hag": 1.20,
+        "min_area": 0.35,
+        "max_area": 48.0,
+        "max_width": 3.8,
+        "max_length": 16.0,
+        "max_ground_slope": 0.22,
+        "footprint_dilation_cells": 1,
+        "lower_clean_min_hag": 0.10,
+    },
+    "rgb_reflection_cleaning": {
+        "enabled": True,
+        "max_ground_slope": 0.12,
+        "max_ground_hag": 0.12,
+        "bg_cell_size": 1.0,
+        "bg_median_radius": 5,
+        "lane_intensity_min": 9500.0,
+        "lane_intensity_ratio": 1.85,
+        "chroma_delta": 0.095,
+        "dark_luma_delta": -0.075,
+        "bright_luma_delta": 0.10,
+        "color_dist_threshold": 0.15,
+        "penumbra_dilation_m": 0.45,
+        "penumbra_dark_luma_delta": -0.035,
+        "penumbra_bright_luma_delta": 0.055,
+        "penumbra_chroma_delta": 0.065,
+        "clean_stripe_chroma_delta": 0.15,
+        "k_neighbors": 8,
+    },
+    "classify_vegetation": {
+        "enabled": True,
+        "exg_threshold": 0.065,
+        "green_red_margin": 0.025,
+        "green_blue_margin": 0.030,
+        "low_max_hag": 0.50,
+        "med_max_hag": 2.00,
+    },
+    "road_only_output": None,
 }
 
 OOM_ERROR_MARKERS = (
@@ -396,6 +473,34 @@ def format_duration(seconds: float) -> str:
     return f"{hours}h {mins:02d}m {secs:02d}s"
 
 
+def ensure_conda_dll_dirs() -> None:
+    """Register conda Library/bin DLL directories on Windows when invoked without conda activate."""
+    if sys.platform != "win32":
+        return
+    py_dir = Path(sys.executable).resolve().parent
+    for sub in (py_dir / "Library" / "bin", py_dir / "DLLs"):
+        if sub.is_dir():
+            sub_str = str(sub)
+            try:
+                os.add_dll_directory(sub_str)  # type: ignore[attr-defined]
+            except (AttributeError, OSError):
+                pass
+            cur_path = os.environ.get("PATH", "")
+            if sub_str.lower() not in cur_path.lower():
+                os.environ["PATH"] = sub_str + os.pathsep + cur_path
+
+
+def deep_merge_dict(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """Recursively merge override dict into a deep copy of base."""
+    out = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge_dict(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
 def find_pdal_executable() -> str:
     """Prefer the PDAL binary inside the active Python/conda environment."""
     py_dir = Path(sys.executable).resolve().parent
@@ -424,9 +529,8 @@ def build_pdal_env(pdal_exe: str) -> Dict[str, str]:
     env = os.environ.copy()
     pdal_path = Path(pdal_exe).resolve()
 
-    # Check typical conda Library/share or POSIX share layouts next to pdal binary.
     share_candidates = [
-        pdal_path.parent.parent / "share",            # <env>/Library/share or <env>/share
+        pdal_path.parent.parent / "share",
         Path(sys.executable).resolve().parent / "Library" / "share",
         Path(sys.executable).resolve().parent.parent / "share",
     ]
@@ -611,8 +715,14 @@ def resolve_path(raw_path: str, base_dir: Path) -> Path:
 
 def load_and_normalize_config(
     config_path: Path,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
-    """Load pipeline.json and normalize stages, tiling config, and analysis config."""
+) -> Tuple[
+    List[Dict[str, Any]],
+    Dict[str, Any],
+    Dict[str, Any],
+    Dict[str, Any],
+    Dict[str, Any],
+]:
+    """Load pipeline.json and normalize stages, tiling, analysis, gap_fill, and road_cleanup configs."""
     with config_path.open("r", encoding="utf-8") as f:
         raw = json.load(f)
 
@@ -620,6 +730,8 @@ def load_and_normalize_config(
         raw_stages = raw
         raw_tiling: Dict[str, Any] = {}
         raw_analysis: Dict[str, Any] = {}
+        raw_gap_fill: Dict[str, Any] = {}
+        raw_road_cleanup: Dict[str, Any] = {}
     elif isinstance(raw, dict):
         if "pipeline" not in raw or not isinstance(raw["pipeline"], list):
             raise ValueError(
@@ -628,16 +740,22 @@ def load_and_normalize_config(
         raw_stages = raw["pipeline"]
         raw_tiling = raw.get("tiling") or {}
         raw_analysis = raw.get("analysis") or {}
+        raw_gap_fill = raw.get("gap_fill") or {}
+        raw_road_cleanup = raw.get("road_cleanup") or {}
     else:
         raise ValueError("pipeline.json bir JSON nesnesi veya listesi olmalıdır.")
 
-    tiling = copy.deepcopy(DEFAULT_TILING)
-    tiling.update(raw_tiling)
-
-    analysis = copy.deepcopy(DEFAULT_ANALYSIS)
-    analysis.update(raw_analysis)
+    tiling = deep_merge_dict(DEFAULT_TILING, raw_tiling)
+    analysis = deep_merge_dict(DEFAULT_ANALYSIS, raw_analysis)
+    gap_fill = deep_merge_dict(DEFAULT_GAP_FILL, raw_gap_fill)
+    road_cleanup = deep_merge_dict(DEFAULT_ROAD_CLEANUP, raw_road_cleanup)
 
     base_dir = config_path.parent
+    if road_cleanup.get("road_only_output"):
+        road_cleanup["road_only_output"] = str(
+            resolve_path(str(road_cleanup["road_only_output"]), base_dir)
+        )
+
     stages: List[Dict[str, Any]] = []
     disabled_tag_map: Dict[str, List[str]] = {}
     last_active_tag: Optional[str] = None
@@ -652,7 +770,6 @@ def load_and_normalize_config(
         else:
             raise ValueError(f"Geçersiz stage tanımı (indeks {idx}): {item!r}")
 
-        # Optional stage toggle: `"enabled": false` cleanly skips the stage.
         enabled = stage.pop("enabled", True)
         if not enabled:
             tag = stage.get("tag")
@@ -669,7 +786,6 @@ def load_and_normalize_config(
         if "type" not in stage:
             raise ValueError(f"Stage tanımında 'type' alanı eksik (indeks {idx}).")
 
-        # Remap any inputs that pointed to a disabled stage's tag.
         if "inputs" in stage and disabled_tag_map:
             raw_inputs = (
                 [stage["inputs"]]
@@ -698,7 +814,1148 @@ def load_and_normalize_config(
     if not any(s["type"].startswith("readers.") for s in stages):
         raise ValueError("pipeline.json içinde en az bir reader stage bulunmalıdır.")
 
-    return stages, tiling, analysis
+    return stages, tiling, analysis, gap_fill, road_cleanup
+
+
+def _fast_grid_median(ix: Any, iy: Any, vals: Any, nx: int, ny: int) -> Tuple[Any, Any, Any, Any]:
+    """Vectorized per-cell median, p25, p75, and count on a 2D grid."""
+    import numpy as np
+
+    cid = iy.astype(np.int64) * nx + ix.astype(np.int64)
+    order = np.lexsort((vals, cid))
+    cid_s = cid[order]
+    val_s = vals[order]
+    uniq, starts, counts = np.unique(cid_s, return_index=True, return_counts=True)
+    med_vals = val_s[starts + (counts // 2)]
+    p75_vals = val_s[starts + np.minimum(counts - 1, (counts * 3) // 4)]
+    p25_vals = val_s[starts + (counts // 4)]
+
+    grid_med = np.full((ny, nx), np.nan, dtype=np.float64)
+    grid_p25 = np.full((ny, nx), np.nan, dtype=np.float64)
+    grid_p75 = np.full((ny, nx), np.nan, dtype=np.float64)
+    grid_cnt = np.zeros((ny, nx), dtype=np.int32)
+    uy, ux = np.divmod(uniq, nx)
+    grid_med[uy, ux] = med_vals
+    grid_p25[uy, ux] = p25_vals
+    grid_p75[uy, ux] = p75_vals
+    grid_cnt[uy, ux] = counts
+    return grid_med, grid_p25, grid_p75, grid_cnt
+
+
+def _fast_grid_mean(ix: Any, iy: Any, vals: Any, nx: int, ny: int) -> Tuple[Any, Any]:
+    """O(N) per-cell mean and count using np.bincount."""
+    import numpy as np
+
+    cid = iy.astype(np.int64) * nx + ix.astype(np.int64)
+    n_cells = nx * ny
+    cnt = np.bincount(cid, minlength=n_cells)
+    sums = np.bincount(cid, weights=vals, minlength=n_cells)
+    mean = np.full(n_cells, np.nan, dtype=np.float64)
+    nz = cnt > 0
+    mean[nz] = sums[nz] / cnt[nz]
+    return mean.reshape((ny, nx)), cnt.reshape((ny, nx)).astype(np.int32)
+
+
+def _nan_median_filter_2d(grid: Any, radius: int) -> Any:
+    """Fill NaNs via nearest-neighbor then apply fast 2D box median filter."""
+    import numpy as np
+    from scipy.ndimage import distance_transform_edt, median_filter
+
+    valid = ~np.isnan(grid)
+    if not np.any(valid):
+        return grid.copy()
+    _, idx = distance_transform_edt(~valid, return_indices=True)
+    filled = grid[idx[0], idx[1]]
+    return median_filter(filled, size=2 * radius + 1, mode="nearest")
+
+
+def _fast_3d_voxel_outlier_mask(
+    x: Any,
+    y: Any,
+    z: Any,
+    voxel_size: float = 0.45,
+    min_neighbors: int = 5,
+) -> Any:
+    """Fast O(N) 3D voxel-neighborhood outlier detector (preserves variable-density asphalt)."""
+    import numpy as np
+
+    n = len(x)
+    if n == 0 or min_neighbors <= 1:
+        return np.zeros(n, dtype=bool)
+
+    vx = np.floor((x - x.min()) / voxel_size).astype(np.int64)
+    vy = np.floor((y - y.min()) / voxel_size).astype(np.int64)
+    vz = np.floor((z - z.min()) / voxel_size).astype(np.int64)
+
+    # Guard against extreme outlier Z/X/Y overflowing bit-packed 21-bit voxel indices
+    max_idx = (1 << 20) - 2
+    out_of_range = (vx > max_idx) | (vy > max_idx) | (vz > max_idx)
+    if np.any(out_of_range):
+        # Flag extreme coordinate outliers immediately, check the rest normally
+        mask = out_of_range.copy()
+        in_idx = np.nonzero(~out_of_range)[0]
+        if len(in_idx) > 0:
+            mask[in_idx] = _fast_3d_voxel_outlier_mask(
+                x[in_idx], y[in_idx], z[in_idx], voxel_size, min_neighbors
+            )
+        return mask
+
+    shift_y = 21
+    shift_z = 42
+    keys = vx + (vy << shift_y) + (vz << shift_z)
+    uniq_k, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
+
+    need_check = counts < min_neighbors
+    if not np.any(need_check):
+        return np.zeros(n, dtype=bool)
+
+    check_idx = np.nonzero(need_check)[0]
+    ck = uniq_k[check_idx]
+    mask_21 = (1 << shift_y) - 1
+    cx = ck & mask_21
+    cy = (ck >> shift_y) & mask_21
+    cz = ck >> shift_z
+    nbr_sum = counts[check_idx].copy()
+
+    for dx in (-1, 0, 1):
+        nx_c = cx + dx
+        for dy in (-1, 0, 1):
+            ny_c = cy + dy
+            for dz in (-1, 0, 1):
+                if dx == 0 and dy == 0 and dz == 0:
+                    continue
+                nz_c = cz + dz
+                valid = (nx_c >= 0) & (ny_c >= 0) & (nz_c >= 0)
+                if not np.any(valid):
+                    continue
+                q_keys = nx_c[valid] + (ny_c[valid] << shift_y) + (nz_c[valid] << shift_z)
+                pos = np.searchsorted(uniq_k, q_keys)
+                pos_clip = np.minimum(pos, len(uniq_k) - 1)
+                hit = uniq_k[pos_clip] == q_keys
+                if np.any(hit):
+                    v_idx = np.nonzero(valid)[0][hit]
+                    nbr_sum[v_idx] += counts[pos_clip[hit]]
+
+    outlier_voxel = np.zeros(len(uniq_k), dtype=bool)
+    outlier_voxel[check_idx] = nbr_sum < min_neighbors
+    return outlier_voxel[inv]
+
+
+def _compute_two_sided_enclosed_mask(occ: Any, max_rad_cells: int) -> Any:
+    """True for cells enclosed by binary_fill_holes OR bounded on opposite sides (N+S or E+W)."""
+    import numpy as np
+    from scipy.ndimage import binary_fill_holes
+
+    h, w = occ.shape
+    enc = binary_fill_holes(occ)
+
+    rows = np.arange(h, dtype=np.int32)[:, None]
+    last_top = np.maximum.accumulate(np.where(occ, rows, -10**6), axis=0)
+    next_bot = np.minimum.accumulate(np.where(occ, rows, 10**6)[::-1, :], axis=0)[::-1, :]
+    ns_ok = ((rows - last_top) <= max_rad_cells) & ((next_bot - rows) <= max_rad_cells)
+
+    cols = np.arange(w, dtype=np.int32)[None, :]
+    last_left = np.maximum.accumulate(np.where(occ, cols, -10**6), axis=1)
+    next_right = np.minimum.accumulate(np.where(occ, cols, 10**6)[:, ::-1], axis=1)[:, ::-1]
+    ew_ok = ((cols - last_left) <= max_rad_cells) & ((next_right - cols) <= max_rad_cells)
+
+    return enc | ns_ok | ew_ok
+
+
+def compute_las_stats_metadata(
+    las_obj: Any, analysis: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Compute PDAL filters.stats-compatible metadata directly from a final LasData object."""
+    import numpy as np
+
+    n = len(las_obj.points)
+    if n == 0:
+        return {"statistic": []}
+
+    count_raw = analysis.get("count") or "Classification"
+    if isinstance(count_raw, str):
+        count_set = {d.strip() for d in count_raw.split(",") if d.strip()}
+    elif isinstance(count_raw, list):
+        count_set = {str(d).strip() for d in count_raw if str(d).strip()}
+    else:
+        count_set = {"Classification"}
+    count_set.add("Synthetic")
+
+    dim_specs = [
+        ("X", "x"),
+        ("Y", "y"),
+        ("Z", "z"),
+        ("Intensity", "intensity"),
+        ("ReturnNumber", "return_number"),
+        ("NumberOfReturns", "number_of_returns"),
+        ("Classification", "classification"),
+        ("Synthetic", "synthetic"),
+        ("Red", "red"),
+        ("Green", "green"),
+        ("Blue", "blue"),
+        ("GpsTime", "gps_time"),
+    ]
+
+    user_dims = analysis.get("dimensions")
+    if isinstance(user_dims, str) and user_dims.strip():
+        allowed = {d.strip() for d in user_dims.split(",") if d.strip()} | count_set
+    elif isinstance(user_dims, list) and user_dims:
+        allowed = {str(d).strip() for d in user_dims if str(d).strip()} | count_set
+    else:
+        allowed = None
+
+    stats_list: List[Dict[str, Any]] = []
+    bbox: Dict[str, float] = {}
+
+    for pdal_name, las_attr in dim_specs:
+        if allowed is not None and pdal_name not in allowed:
+            continue
+        if not hasattr(las_obj, las_attr):
+            continue
+        arr = np.asarray(getattr(las_obj, las_attr), dtype=np.float64)
+        vmin = float(arr.min())
+        vmax = float(arr.max())
+        vmean = float(arr.mean())
+        vvar = float(arr.var(ddof=1)) if n > 1 else 0.0
+        entry: Dict[str, Any] = {
+            "name": pdal_name,
+            "count": n,
+            "minimum": vmin,
+            "maximum": vmax,
+            "average": vmean,
+            "stddev": math.sqrt(max(0.0, vvar)),
+            "variance": vvar,
+        }
+        if pdal_name in count_set:
+            u_vals, u_cnts = np.unique(arr, return_counts=True)
+            entry["counts"] = [
+                f"{normalize_numeric_label(str(v))}/{int(c)}"
+                for v, c in zip(u_vals, u_cnts)
+            ]
+        stats_list.append(entry)
+        if pdal_name == "X":
+            bbox["minx"], bbox["maxx"] = vmin, vmax
+        elif pdal_name == "Y":
+            bbox["miny"], bbox["maxy"] = vmin, vmax
+        elif pdal_name == "Z":
+            bbox["minz"], bbox["maxz"] = vmin, vmax
+
+    meta: Dict[str, Any] = {"statistic": stats_list}
+    if len(bbox) == 6:
+        meta["bbox"] = {"native": {"bbox": bbox}}
+    return meta
+
+
+def postprocess_tile(
+    tile_path: Path,
+    tile: TileSpec,
+    road_cfg: Dict[str, Any],
+    gap_cfg: Dict[str, Any],
+    analysis: Dict[str, Any],
+    strip_buffer: bool = True,
+    origin_x: float = 0.0,
+    origin_y: float = 0.0,
+    road_only_tile_path: Optional[Path] = None,
+) -> Tuple[Dict[str, int], Optional[Dict[str, Any]]]:
+    """Run vectorized per-tile cleanup (3D outliers, multipath, moving/parked vehicles,
+    vegetation classification, asphalt RGB reflection cleaning), seamless gridded-TIN
+    gap filling, guaranteed buffer stripping, and optional road-only export."""
+    ensure_conda_dll_dirs()
+    import laspy
+    import numpy as np
+    from scipy.interpolate import LinearNDInterpolator
+    from scipy.ndimage import binary_dilation, distance_transform_edt, label
+    from scipy.spatial import Delaunay, QhullError, cKDTree
+
+    pp_stats: Dict[str, int] = {
+        "outliers_3d_removed": 0,
+        "multipath_removed": 0,
+        "vehicles_removed": 0,
+        "rgb_reflections_cleaned": 0,
+        "gap_points_added": 0,
+    }
+
+    las = laspy.read(tile_path)
+    n_orig = len(las.points)
+    if n_orig == 0:
+        return pp_stats, None
+
+    x = np.asarray(las.x, dtype=np.float64)
+    y = np.asarray(las.y, dtype=np.float64)
+    z = np.asarray(las.z, dtype=np.float64)
+
+    do_road = bool(road_cfg.get("enabled", False))
+    do_gap = bool(gap_cfg.get("enabled", False))
+    ground_class = int(
+        road_cfg.get("ground_class", gap_cfg.get("ground_class", 2))
+    )
+
+    # Even for tiny tiles (< 10 points), ALWAYS strip buffer cleanly!
+    if n_orig < 10:
+        core_mask = (
+            (x >= tile.xmin)
+            & (x < tile.xmax)
+            & (y >= tile.ymin)
+            & (y < tile.ymax)
+        ) if strip_buffer else np.ones(n_orig, dtype=bool)
+        out_las = laspy.LasData(copy.deepcopy(las.header))
+        out_las.points = las.points[core_mask]
+        out_las.write(tile_path)
+        if road_only_tile_path is not None and len(out_las.points) > 0:
+            cls_s = np.asarray(out_las.classification)
+            rm = cls_s == ground_class
+            if np.any(rm):
+                road_only_tile_path.parent.mkdir(parents=True, exist_ok=True)
+                r_las = laspy.LasData(copy.deepcopy(out_las.header))
+                r_las.points = out_las.points[rm]
+                r_las.write(road_only_tile_path)
+        stats_meta = (
+            compute_las_stats_metadata(out_las, analysis)
+            if analysis.get("enabled", False)
+            else None
+        )
+        return pp_stats, stats_meta
+
+    cls = np.asarray(las.classification, dtype=np.uint8).copy()
+    has_rgb = hasattr(las, "red") and hasattr(las, "green") and hasattr(las, "blue")
+    r = np.asarray(las.red, dtype=np.float64).copy() if has_rgb else None
+    g = np.asarray(las.green, dtype=np.float64).copy() if has_rgb else None
+    b = np.asarray(las.blue, dtype=np.float64).copy() if has_rgb else None
+    has_int = hasattr(las, "intensity")
+    inten = np.asarray(las.intensity, dtype=np.float64) if has_int else None
+    has_gps = hasattr(las, "gps_time")
+    gps = np.asarray(las.gps_time, dtype=np.float64) if has_gps else None
+
+    keep = np.ones(n_orig, dtype=bool)
+    in_core_bounds = (
+        (x >= tile.xmin)
+        & (x < tile.xmax)
+        & (y >= tile.ymin)
+        & (y < tile.ymax)
+    ) if strip_buffer else np.ones(n_orig, dtype=bool)
+
+    # ------------------------------------------------------------------
+    # STEP 1: Fast 3D Voxel Radius Outlier Removal
+    # ------------------------------------------------------------------
+    if do_road:
+        vox_cfg = road_cfg.get("voxel_outlier") or {}
+        if vox_cfg.get("enabled", True):
+            out_3d = _fast_3d_voxel_outlier_mask(
+                x,
+                y,
+                z,
+                voxel_size=float(vox_cfg.get("voxel_size", 0.45)),
+                min_neighbors=int(vox_cfg.get("min_neighbors", 5)),
+            )
+            keep[out_3d] = False
+            pp_stats["outliers_3d_removed"] = int((out_3d & in_core_bounds).sum())
+
+    if not np.any(keep):
+        out_las = laspy.LasData(copy.deepcopy(las.header))
+        out_las.points = las.points[keep]
+        out_las.write(tile_path)
+        return pp_stats, None
+
+    xmin_all = float(x[keep].min())
+    xmax_all = float(x[keep].max())
+    ymin_all = float(y[keep].min())
+    ymax_all = float(y[keep].max())
+
+    # ------------------------------------------------------------------
+    # STEP 2: Multipath / Below-Ground Cleaning & Ground Surface Model
+    # ------------------------------------------------------------------
+    mp_cfg = (road_cfg.get("multipath") or {}) if do_road else {}
+    g_res = float(mp_cfg.get("grid_resolution", 0.50))
+    gx0 = math.floor((xmin_all - origin_x) / g_res) * g_res + origin_x
+    gy0 = math.floor((ymin_all - origin_y) / g_res) * g_res + origin_y
+    gnx = max(1, int(math.floor((xmax_all - gx0) / g_res)) + 1)
+    gny = max(1, int(math.floor((ymax_all - gy0) / g_res)) + 1)
+    gix = np.clip(np.floor((x - gx0) / g_res).astype(np.int32), 0, gnx - 1)
+    giy = np.clip(np.floor((y - gy0) / g_res).astype(np.int32), 0, gny - 1)
+
+    gnd_mask = (cls == ground_class) & keep
+    if gnd_mask.sum() >= 20:
+        z_med, _, z_p75, g_cnt = _fast_grid_median(
+            gix[gnd_mask], giy[gnd_mask], z[gnd_mask], gnx, gny
+        )
+        pocket_cells = np.zeros((gny, gnx), dtype=bool)
+        if do_road and mp_cfg.get("enabled", True):
+            col_drop = float(mp_cfg.get("column_drop_threshold", 0.25))
+            col_min = int(mp_cfg.get("column_min_points", 8))
+            pock_drop = float(mp_cfg.get("pocket_drop_threshold", 0.30))
+            pock_max_cells = max(
+                1, int(round(float(mp_cfg.get("pocket_max_area", 15.0)) / (g_res * g_res)))
+            )
+
+            col_multipath = (
+                keep & (g_cnt[giy, gix] >= col_min) & (z < z_p75[giy, gix] - col_drop)
+            )
+            z_smooth = _nan_median_filter_2d(z_med, radius=3)
+            depressed_cells = (~np.isnan(z_med)) & (z_med < z_smooth - pock_drop)
+            lbl_d, n_d = label(depressed_cells)
+            if n_d > 0:
+                sizes = np.bincount(lbl_d.ravel())
+                for cid_i in range(1, n_d + 1):
+                    if sizes[cid_i] <= pock_max_cells:
+                        comp = lbl_d == cid_i
+                        ring = binary_dilation(comp, iterations=2) & (~comp)
+                        ring_valid = ring & (~np.isnan(z_med))
+                        if ring_valid.sum() >= 6:
+                            if float(np.nanmedian(z_med[comp])) < (
+                                float(np.nanmedian(z_med[ring_valid])) - pock_drop
+                            ):
+                                pocket_cells |= comp
+            pocket_multipath = (
+                keep & pocket_cells[giy, gix] & (z < z_smooth[giy, gix] - col_drop)
+            )
+            multipath_mask = col_multipath | pocket_multipath
+            keep[multipath_mask] = False
+            pp_stats["multipath_removed"] = int((multipath_mask & in_core_bounds).sum())
+
+            gnd_mask = (cls == ground_class) & keep
+            if gnd_mask.sum() >= 10:
+                z_med, _, _, g_cnt = _fast_grid_median(
+                    gix[gnd_mask], giy[gnd_mask], z[gnd_mask], gnx, gny
+                )
+
+        valid_g = ~np.isnan(z_med)
+        if np.any(valid_g):
+            _, nn_idx = distance_transform_edt(~valid_g, return_indices=True)
+            z_ground_grid = z_med[nn_idx[0], nn_idx[1]]
+            if np.any(pocket_cells):
+                rescue = (
+                    keep
+                    & (cls != ground_class)
+                    & pocket_cells[giy, gix]
+                    & (np.abs(z - z_ground_grid[giy, gix]) <= 0.12)
+                )
+                cls[rescue] = ground_class
+        else:
+            z_ground_grid = np.full((gny, gnx), float(np.median(z[keep])), dtype=np.float64)
+    else:
+        z_ground_grid = np.full((gny, gnx), float(np.median(z[keep])), dtype=np.float64)
+
+    hag = z - z_ground_grid[giy, gix]
+    if gny >= 2 and gnx >= 2:
+        gy_grad, gx_grad = np.gradient(z_ground_grid, g_res)
+        g_slope = np.hypot(gx_grad, gy_grad)
+    else:
+        g_slope = np.zeros((gny, gnx), dtype=np.float64)
+
+    # ------------------------------------------------------------------
+    # STEP 3: 3D Vehicle Removal (Moving + Parked Vehicles)
+    # ------------------------------------------------------------------
+    if do_road:
+        veh_cfg = road_cfg.get("vehicle_removal") or {}
+        if veh_cfg.get("enabled", True):
+            veh_removed = np.zeros(n_orig, dtype=bool)
+            max_h_veh = float(veh_cfg.get("max_height", 4.30))
+
+            # 3a. Multi-pass temporal moving vehicle removal
+            if (
+                veh_cfg.get("use_temporal", True)
+                and has_gps
+                and float(gps[keep].max() - gps[keep].min()) > 30.0
+            ):
+                t_res = float(veh_cfg.get("temporal_cell_size", 0.40))
+                min_dt = float(veh_cfg.get("temporal_min_gap_seconds", 10.0))
+                t_min_hag = float(veh_cfg.get("temporal_min_hag", 0.35))
+                tnx = max(1, int(math.floor((xmax_all - xmin_all) / t_res)) + 1)
+                tny = max(1, int(math.floor((ymax_all - ymin_all) / t_res)) + 1)
+                tix = np.clip(np.floor((x - xmin_all) / t_res).astype(np.int32), 0, tnx - 1)
+                tiy = np.clip(np.floor((y - ymin_all) / t_res).astype(np.int32), 0, tny - 1)
+
+                bare_g = keep & (cls == ground_class) & (np.abs(hag) <= 0.10)
+                if np.any(bare_g):
+                    g_tmin = np.full((tny, tnx), np.inf, dtype=np.float64)
+                    g_tmax = np.full((tny, tnx), -np.inf, dtype=np.float64)
+                    np.minimum.at(g_tmin, (tiy[bare_g], tix[bare_g]), gps[bare_g])
+                    np.maximum.at(g_tmax, (tiy[bare_g], tix[bare_g]), gps[bare_g])
+
+                    elev_cand = (
+                        keep
+                        & (cls != ground_class)
+                        & (hag >= t_min_hag)
+                        & (hag <= max_h_veh)
+                        & (g_slope[giy, gix] < 0.18)
+                    )
+                    if np.any(elev_cand):
+                        tall_cells = np.zeros((tny, tnx), dtype=bool)
+                        tall_pts = keep & (hag > max_h_veh + 0.20)
+                        if np.any(tall_pts):
+                            tall_cells[tiy[tall_pts], tix[tall_pts]] = True
+                            tall_cells = binary_dilation(tall_cells, iterations=1)
+
+                        diff_pass = (
+                            (np.isfinite(g_tmin[tiy, tix]) & (np.abs(gps - g_tmin[tiy, tix]) > min_dt))
+                            | (np.isfinite(g_tmax[tiy, tix]) & (np.abs(gps - g_tmax[tiy, tix]) > min_dt))
+                        )
+                        e_tmin = np.full((tny, tnx), np.inf, dtype=np.float64)
+                        e_tmax = np.full((tny, tnx), -np.inf, dtype=np.float64)
+                        np.minimum.at(e_tmin, (tiy[elev_cand], tix[elev_cand]), gps[elev_cand])
+                        np.maximum.at(e_tmax, (tiy[elev_cand], tix[elev_cand]), gps[elev_cand])
+                        static_elev = (e_tmax - e_tmin) > min_dt
+
+                        moving_veh = (
+                            elev_cand
+                            & diff_pass
+                            & (~static_elev[tiy, tix])
+                            & (~tall_cells[tiy, tix])
+                        )
+                        veh_removed |= moving_veh
+
+            # 3b. Geometric 3D OBB cluster detector (parked + single-pass moving vehicles)
+            vres = float(veh_cfg.get("voxel_size", 0.30))
+            upper_min_hag = float(veh_cfg.get("upper_min_hag", 0.95))
+            min_h_veh = float(veh_cfg.get("min_height", 1.05))
+            max_base_hag = float(veh_cfg.get("max_base_hag", 1.20))
+            min_area = float(veh_cfg.get("min_area", 0.35))
+            max_area = float(veh_cfg.get("max_area", 48.0))
+            max_w_veh = float(veh_cfg.get("max_width", 3.8))
+            max_l_veh = float(veh_cfg.get("max_length", 16.0))
+            max_g_slope = float(veh_cfg.get("max_ground_slope", 0.22))
+            dil_cells = int(veh_cfg.get("footprint_dilation_cells", 1))
+            lower_min_hag = float(veh_cfg.get("lower_clean_min_hag", 0.10))
+
+            vnx = max(1, int(math.floor((xmax_all - xmin_all) / vres)) + 1)
+            vny = max(1, int(math.floor((ymax_all - ymin_all) / vres)) + 1)
+            vix = np.clip(np.floor((x - xmin_all) / vres).astype(np.int32), 0, vnx - 1)
+            viy = np.clip(np.floor((y - ymin_all) / vres).astype(np.int32), 0, vny - 1)
+
+            upper_ng = keep & (~veh_removed) & (cls != ground_class) & (hag >= upper_min_hag)
+            if np.any(upper_ng):
+                u_grid = np.zeros((vny, vnx), dtype=bool)
+                u_grid[viy[upper_ng], vix[upper_ng]] = True
+                u_max_hag = np.full((vny, vnx), -np.inf, dtype=np.float64)
+                np.maximum.at(u_max_hag, (viy[upper_ng], vix[upper_ng]), hag[upper_ng])
+
+                all_ng = keep & (~veh_removed) & (cls != ground_class) & (hag >= 0.15)
+                u_min_hag = np.full((vny, vnx), np.inf, dtype=np.float64)
+                if np.any(all_ng):
+                    np.minimum.at(u_min_hag, (viy[all_ng], vix[all_ng]), hag[all_ng])
+
+                if has_rgb:
+                    exg = (2.0 * g - r - b) / 65535.0
+                    u_exg_sum = np.zeros((vny, vnx), dtype=np.float64)
+                    u_exg_cnt = np.zeros((vny, vnx), dtype=np.int32)
+                    np.add.at(u_exg_sum, (viy[upper_ng], vix[upper_ng]), exg[upper_ng])
+                    np.add.at(u_exg_cnt, (viy[upper_ng], vix[upper_ng]), 1)
+                    u_exg = np.divide(u_exg_sum, np.maximum(u_exg_cnt, 1))
+                else:
+                    u_exg = np.zeros((vny, vnx), dtype=np.float64)
+
+                lbl_v, n_v = label(u_grid, structure=np.ones((3, 3), dtype=int))
+                veh_cells = np.zeros((vny, vnx), dtype=bool)
+                if n_v > 0:
+                    ys_c, xs_c = np.nonzero(u_grid)
+                    c_ids = lbl_v[ys_c, xs_c]
+                    ord_v = np.argsort(c_ids)
+                    c_ids_s = c_ids[ord_v]
+                    ys_s, xs_s = ys_c[ord_v], xs_c[ord_v]
+                    _, st_v, cnt_v = np.unique(
+                        c_ids_s, return_index=True, return_counts=True
+                    )
+                    cell_area = vres * vres
+                    for s_i, n_i in zip(st_v, cnt_v):
+                        area = n_i * cell_area
+                        if area < min_area or area > max_area:
+                            continue
+                        cy = ys_s[s_i : s_i + n_i]
+                        cx = xs_s[s_i : s_i + n_i]
+                        max_h = float(u_max_hag[cy, cx].max())
+                        if max_h > max_h_veh or max_h < min_h_veh:
+                            continue
+                        min_h = float(u_min_hag[cy, cx].min())
+                        if min_h > max_base_hag:
+                            continue
+                        if float(np.median(u_exg[cy, cx])) > 0.045:
+                            continue
+                        gx_c = np.clip(
+                            np.floor((xmin_all + cx * vres - gx0) / g_res).astype(np.int32),
+                            0,
+                            gnx - 1,
+                        )
+                        gy_c = np.clip(
+                            np.floor((ymin_all + cy * vres - gy0) / g_res).astype(np.int32),
+                            0,
+                            gny - 1,
+                        )
+                        if float(np.median(g_slope[gy_c, gx_c])) > max_g_slope:
+                            continue
+                        pts_2d = np.column_stack((cx * vres, cy * vres))
+                        if len(pts_2d) >= 3:
+                            centered = pts_2d - pts_2d.mean(axis=0)
+                            cov = np.cov(centered.T)
+                            _, eigvecs = np.linalg.eigh(cov)
+                            proj = centered @ eigvecs
+                            span_w = float(proj[:, 0].max() - proj[:, 0].min()) + vres
+                            span_l = float(proj[:, 1].max() - proj[:, 1].min()) + vres
+                        else:
+                            span_w, span_l = vres, float(n_i) * vres
+                        if span_l > max_l_veh or span_w > max_w_veh:
+                            continue
+                        if span_l < 0.90 and span_w < 0.90:
+                            continue
+                        veh_cells[cy, cx] = True
+
+                if np.any(veh_cells):
+                    veh_foot = (
+                        binary_dilation(veh_cells, iterations=dil_cells)
+                        if dil_cells > 0
+                        else veh_cells
+                    )
+                    geom_veh = (
+                        keep
+                        & (~veh_removed)
+                        & veh_foot[viy, vix]
+                        & (hag > lower_min_hag)
+                        & (hag <= max_h_veh)
+                    )
+                    veh_removed |= geom_veh
+
+            keep[veh_removed] = False
+            pp_stats["vehicles_removed"] = int((veh_removed & in_core_bounds).sum())
+
+    # ------------------------------------------------------------------
+    # STEP 4: ASPRS Vegetation vs Structure Classification
+    # ------------------------------------------------------------------
+    if do_road:
+        veg_cfg = road_cfg.get("classify_vegetation") or {}
+        if veg_cfg.get("enabled", True) and has_rgb:
+            ng_keep = keep & (cls != ground_class)
+            if np.any(ng_keep):
+                rn = r[ng_keep] / 65535.0
+                gn = g[ng_keep] / 65535.0
+                bn = b[ng_keep] / 65535.0
+                exg_ng = 2.0 * gn - rn - bn
+                exg_thr = float(veg_cfg.get("exg_threshold", 0.065))
+                gr_margin = float(veg_cfg.get("green_red_margin", 0.025))
+                gb_margin = float(veg_cfg.get("green_blue_margin", 0.030))
+                low_max = float(veg_cfg.get("low_max_hag", 0.50))
+                med_max = float(veg_cfg.get("med_max_hag", 2.00))
+
+                is_veg = (
+                    (gn > rn + gr_margin)
+                    & (gn > bn + gb_margin)
+                    & (exg_ng > exg_thr)
+                )
+                h_ng = hag[ng_keep]
+                new_cls = np.ones(int(ng_keep.sum()), dtype=np.uint8)
+                new_cls[is_veg & (h_ng < low_max)] = 3
+                new_cls[is_veg & (h_ng >= low_max) & (h_ng < med_max)] = 4
+                new_cls[is_veg & (h_ng >= med_max)] = 5
+                cls[ng_keep] = new_cls
+
+    # ------------------------------------------------------------------
+    # STEP 5: Road RGB Vehicle-Reflection / Shadow Cleaning (with Hysteresis!)
+    # ------------------------------------------------------------------
+    if do_road and has_rgb and has_int:
+        rgb_cfg = road_cfg.get("rgb_reflection_cleaning") or {}
+        if rgb_cfg.get("enabled", True):
+            max_r_slope = float(rgb_cfg.get("max_ground_slope", 0.12))
+            max_r_hag = float(rgb_cfg.get("max_ground_hag", 0.12))
+            flat_gnd = (
+                keep
+                & (cls == ground_class)
+                & (g_slope[giy, gix] < max_r_slope)
+                & (np.abs(hag) <= max_r_hag)
+            )
+            if flat_gnd.sum() >= 300:
+                c_res = float(rgb_cfg.get("bg_cell_size", 1.0))
+                bg_rad = int(rgb_cfg.get("bg_median_radius", 5))
+                cx0 = math.floor((xmin_all - origin_x) / c_res) * c_res + origin_x
+                cy0 = math.floor((ymin_all - origin_y) / c_res) * c_res + origin_y
+                cnx = max(1, int(math.floor((xmax_all - cx0) / c_res)) + 1)
+                cny = max(1, int(math.floor((ymax_all - cy0) / c_res)) + 1)
+                cix = np.clip(np.floor((x - cx0) / c_res).astype(np.int32), 0, cnx - 1)
+                ciy = np.clip(np.floor((y - cy0) / c_res).astype(np.int32), 0, cny - 1)
+
+                i_med, _ = _fast_grid_mean(
+                    cix[flat_gnd], ciy[flat_gnd], inten[flat_gnd], cnx, cny
+                )
+                i_bg = _nan_median_filter_2d(i_med, radius=bg_rad)
+                pt_i_bg = i_bg[ciy, cix]
+                lane_i_min = float(rgb_cfg.get("lane_intensity_min", 9500.0))
+                lane_i_ratio = float(rgb_cfg.get("lane_intensity_ratio", 1.85))
+                is_lane_paint = inten > np.maximum(lane_i_min, pt_i_bg * lane_i_ratio)
+
+                chroma_all = (
+                    np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+                ) / 65535.0
+                luma_all = (0.299 * r + 0.587 * g + 0.114 * b) / 65535.0
+                bare_asphalt = flat_gnd & (~is_lane_paint)
+                ref_asphalt = (
+                    bare_asphalt
+                    & (chroma_all < 0.14)
+                    & (luma_all > 0.25)
+                    & (luma_all < 0.65)
+                )
+                if ref_asphalt.sum() < 200:
+                    ref_asphalt = bare_asphalt
+
+                if ref_asphalt.sum() >= 50:
+                    r_med, _ = _fast_grid_mean(
+                        cix[ref_asphalt], ciy[ref_asphalt], r[ref_asphalt], cnx, cny
+                    )
+                    g_med, _ = _fast_grid_mean(
+                        cix[ref_asphalt], ciy[ref_asphalt], g[ref_asphalt], cnx, cny
+                    )
+                    b_med, _ = _fast_grid_mean(
+                        cix[ref_asphalt], ciy[ref_asphalt], b[ref_asphalt], cnx, cny
+                    )
+
+                    r_bg = _nan_median_filter_2d(r_med, radius=bg_rad)
+                    g_bg = _nan_median_filter_2d(g_med, radius=bg_rad)
+                    b_bg = _nan_median_filter_2d(b_med, radius=bg_rad)
+
+                    pr_bg = r_bg[ciy, cix]
+                    pg_bg = g_bg[ciy, cix]
+                    pb_bg = b_bg[ciy, cix]
+                    pl_bg = (0.299 * pr_bg + 0.587 * pg_bg + 0.114 * pb_bg) / 65535.0
+                    pc_bg = (
+                        np.maximum(np.maximum(pr_bg, pg_bg), pb_bg)
+                        - np.minimum(np.minimum(pr_bg, pg_bg), pb_bg)
+                    ) / 65535.0
+
+                    dl = luma_all - pl_bg
+                    dc = chroma_all - pc_bg
+                    color_dist = (
+                        np.sqrt((r - pr_bg) ** 2 + (g - pg_bg) ** 2 + (b - pb_bg) ** 2)
+                        / 65535.0
+                    )
+
+                    bad_core = bare_asphalt & (
+                        (dc > float(rgb_cfg.get("chroma_delta", 0.095)))
+                        | (dl < float(rgb_cfg.get("dark_luma_delta", -0.075)))
+                        | (dl > float(rgb_cfg.get("bright_luma_delta", 0.10)))
+                        | (color_dist > float(rgb_cfg.get("color_dist_threshold", 0.15)))
+                    )
+
+                    # Hysteresis dilation: grow strong shadow/reflection cores into soft penumbra edges
+                    pen_m = float(rgb_cfg.get("penumbra_dilation_m", 0.45))
+                    if np.any(bad_core) and pen_m > 0:
+                        p_res = 0.25
+                        pnx = max(1, int(math.floor((xmax_all - xmin_all) / p_res)) + 1)
+                        pny = max(1, int(math.floor((ymax_all - ymin_all) / p_res)) + 1)
+                        pix = np.clip(
+                            np.floor((x - xmin_all) / p_res).astype(np.int32), 0, pnx - 1
+                        )
+                        piy = np.clip(
+                            np.floor((y - ymin_all) / p_res).astype(np.int32), 0, pny - 1
+                        )
+                        core_grid = np.zeros((pny, pnx), dtype=bool)
+                        core_grid[piy[bad_core], pix[bad_core]] = True
+                        pen_iters = max(1, int(round(pen_m / p_res)))
+                        near_core = binary_dilation(core_grid, iterations=pen_iters)
+                        bad_penumbra = (
+                            bare_asphalt
+                            & near_core[piy, pix]
+                            & (
+                                (dl < float(rgb_cfg.get("penumbra_dark_luma_delta", -0.035)))
+                                | (dl > float(rgb_cfg.get("penumbra_bright_luma_delta", 0.055)))
+                                | (dc > float(rgb_cfg.get("penumbra_chroma_delta", 0.065)))
+                            )
+                        )
+                        bad_rgb_asphalt = bad_core | bad_penumbra
+                    else:
+                        bad_rgb_asphalt = bad_core
+
+                    stripe_dc = float(rgb_cfg.get("clean_stripe_chroma_delta", 0.15))
+                    bad_rgb_stripe = flat_gnd & is_lane_paint & (dc > stripe_dc)
+
+                    if np.any(bad_rgb_asphalt):
+                        clean_asphalt = bare_asphalt & (~bad_rgb_asphalt)
+                        if clean_asphalt.sum() >= 50:
+                            cr_med, _ = _fast_grid_mean(
+                                gix[clean_asphalt],
+                                giy[clean_asphalt],
+                                r[clean_asphalt],
+                                gnx,
+                                gny,
+                            )
+                            cg_med, _ = _fast_grid_mean(
+                                gix[clean_asphalt],
+                                giy[clean_asphalt],
+                                g[clean_asphalt],
+                                gnx,
+                                gny,
+                            )
+                            cb_med, _ = _fast_grid_mean(
+                                gix[clean_asphalt],
+                                giy[clean_asphalt],
+                                b[clean_asphalt],
+                                gnx,
+                                gny,
+                            )
+                            valid_c = ~np.isnan(cr_med)
+                            vy, vx = np.nonzero(valid_c)
+                            if len(vx) > 0:
+                                cell_xy = np.column_stack(
+                                    (gx0 + (vx + 0.5) * g_res, gy0 + (vy + 0.5) * g_res)
+                                )
+                                cell_rgb = np.column_stack(
+                                    (cr_med[vy, vx], cg_med[vy, vx], cb_med[vy, vx])
+                                )
+                                tree_c = cKDTree(cell_xy)
+                                k_c = min(int(rgb_cfg.get("k_neighbors", 8)), len(cell_xy))
+                                dists_c, idx_c = tree_c.query(
+                                    np.column_stack(
+                                        (x[bad_rgb_asphalt], y[bad_rgb_asphalt])
+                                    ),
+                                    k=k_c,
+                                )
+                                if k_c == 1:
+                                    dists_c = dists_c[:, None]
+                                    idx_c = idx_c[:, None]
+                                w = 1.0 / np.maximum(dists_c, 0.1)
+                                w /= w.sum(axis=1, keepdims=True)
+                                new_rgb = np.einsum("ij,ijk->ik", w, cell_rgb[idx_c])
+                                i_rel = np.clip(
+                                    (inten[bad_rgb_asphalt] - pt_i_bg[bad_rgb_asphalt])
+                                    / np.maximum(pt_i_bg[bad_rgb_asphalt], 1000.0),
+                                    -0.15,
+                                    0.15,
+                                )
+                                factor = 1.0 + 0.12 * i_rel
+                                r[bad_rgb_asphalt] = np.clip(new_rgb[:, 0] * factor, 0, 65535)
+                                g[bad_rgb_asphalt] = np.clip(new_rgb[:, 1] * factor, 0, 65535)
+                                b[bad_rgb_asphalt] = np.clip(new_rgb[:, 2] * factor, 0, 65535)
+                                pp_stats["rgb_reflections_cleaned"] += int(
+                                    (bad_rgb_asphalt & in_core_bounds).sum()
+                                )
+
+                    if np.any(bad_rgb_stripe):
+                        lum = np.clip(
+                            0.299 * r[bad_rgb_stripe]
+                            + 0.587 * g[bad_rgb_stripe]
+                            + 0.114 * b[bad_rgb_stripe],
+                            35000.0,
+                            62000.0,
+                        )
+                        r[bad_rgb_stripe] = lum
+                        g[bad_rgb_stripe] = lum * 0.98
+                        b[bad_rgb_stripe] = lum * 0.93
+                        pp_stats["rgb_reflections_cleaned"] += int(
+                            (bad_rgb_stripe & in_core_bounds).sum()
+                        )
+
+    # ------------------------------------------------------------------
+    # STEP 6: Seamless Gridded-TIN Road Gap Filling (Ground Class Only!)
+    # ------------------------------------------------------------------
+    syn_xy = np.empty((0, 2), dtype=np.float64)
+    syn_z = np.empty((0,), dtype=np.float64)
+    syn_rgb = None
+    syn_int = None
+    syn_gps = None
+
+    if do_gap:
+        gap_ground_cls = int(gap_cfg.get("ground_class", ground_class))
+        syn_class = int(gap_cfg.get("synthetic_class", gap_ground_cls))
+        f_res = float(gap_cfg.get("grid_resolution", 0.08))
+        tin_res = float(gap_cfg.get("tin_resolution", max(0.20, f_res)))
+        min_gap_dist = float(gap_cfg.get("min_gap_distance", 0.30))
+        max_gap_dist = float(gap_cfg.get("max_gap_distance", 5.0))
+        max_tri_edge = float(
+            gap_cfg.get("max_triangle_edge", max(max_gap_dist * 2.2, 8.0))
+        )
+        max_tri_slope = float(gap_cfg.get("max_triangle_slope", 0.28))
+        max_tri_z_span = float(gap_cfg.get("max_triangle_z_span", 0.80))
+        jitter_ratio = float(gap_cfg.get("jitter_ratio", 0.22))
+        k_rgb = int(gap_cfg.get("rgb_k_neighbors", 6))
+
+        gnd_clean = keep & (cls == gap_ground_cls)
+        if gnd_clean.sum() >= 20 and f_res > 0:
+            fx0 = math.floor((xmin_all - origin_x) / f_res) * f_res + origin_x
+            fy0 = math.floor((ymin_all - origin_y) / f_res) * f_res + origin_y
+            fnx = max(1, int(math.floor((xmax_all - fx0) / f_res)) + 1)
+            fny = max(1, int(math.floor((ymax_all - fy0) / f_res)) + 1)
+            fix = np.clip(
+                np.floor((x[gnd_clean] - fx0) / f_res).astype(np.int32), 0, fnx - 1
+            )
+            fiy = np.clip(
+                np.floor((y[gnd_clean] - fy0) / f_res).astype(np.int32), 0, fny - 1
+            )
+
+            occ_fine = np.zeros((fny, fnx), dtype=bool)
+            occ_fine[fiy, fix] = True
+
+            dist_m = distance_transform_edt(~occ_fine) * f_res
+            max_rad_cells = max(1, int(math.ceil(max_gap_dist / f_res)))
+            enclosed = _compute_two_sided_enclosed_mask(occ_fine, max_rad_cells)
+            cand_empty = enclosed & (~occ_fine)
+
+            lbl_h, n_h = label(cand_empty)
+            valid_hole_mask = np.zeros_like(cand_empty)
+            if n_h > 0:
+                hy_all, hx_all = np.nonzero(cand_empty)
+                h_ids = lbl_h[hy_all, hx_all]
+                max_d_per_comp = np.zeros(n_h + 1, dtype=np.float64)
+                np.maximum.at(max_d_per_comp, h_ids, dist_m[hy_all, hx_all])
+                keep_comp = np.zeros(n_h + 1, dtype=bool)
+                keep_comp[1:] = (max_d_per_comp[1:] >= min_gap_dist) & (
+                    max_d_per_comp[1:] <= max_gap_dist
+                )
+                valid_hole_mask[hy_all, hx_all] = keep_comp[h_ids]
+
+            gx_coords = fx0 + (np.arange(fnx) + 0.5) * f_res
+            gy_coords = fy0 + (np.arange(fny) + 0.5) * f_res
+            core_col = (gx_coords >= tile.xmin) & (gx_coords < tile.xmax)
+            core_row = (gy_coords >= tile.ymin) & (gy_coords < tile.ymax)
+            valid_hole_core = valid_hole_mask & core_row[:, None] & core_col[None, :]
+
+            gap_iy, gap_ix = np.nonzero(valid_hole_core)
+            if len(gap_ix) > 0:
+                tx0 = math.floor((xmin_all - origin_x) / tin_res) * tin_res + origin_x
+                ty0 = math.floor((ymin_all - origin_y) / tin_res) * tin_res + origin_y
+                tnx = max(1, int(math.floor((xmax_all - tx0) / tin_res)) + 1)
+                tny = max(1, int(math.floor((ymax_all - ty0) / tin_res)) + 1)
+                tix_g = np.clip(
+                    np.floor((x[gnd_clean] - tx0) / tin_res).astype(np.int32), 0, tnx - 1
+                )
+                tiy_g = np.clip(
+                    np.floor((y[gnd_clean] - ty0) / tin_res).astype(np.int32), 0, tny - 1
+                )
+                tz_med, _, _, t_cnt = _fast_grid_median(
+                    tix_g, tiy_g, z[gnd_clean], tnx, tny
+                )
+                t_occ = t_cnt > 0
+
+                h_tx = np.clip(
+                    np.floor((gx_coords[gap_ix] - tx0) / tin_res).astype(np.int32),
+                    0,
+                    tnx - 1,
+                )
+                h_ty = np.clip(
+                    np.floor((gy_coords[gap_iy] - ty0) / tin_res).astype(np.int32),
+                    0,
+                    tny - 1,
+                )
+                near_h = np.zeros((tny, tnx), dtype=bool)
+                near_h[h_ty, h_tx] = True
+                near_h = binary_dilation(
+                    near_h, iterations=max(4, int(round(3.5 / tin_res)))
+                )
+                tri_occ = t_occ & near_h
+
+                ty, tx = np.nonzero(tri_occ)
+                if len(tx) >= 4:
+                    tri_xy = np.column_stack(
+                        (tx0 + (tx + 0.5) * tin_res, ty0 + (ty + 0.5) * tin_res)
+                    )
+                    tri_z = tz_med[ty, tx]
+
+                    if jitter_ratio > 0:
+                        seed = abs(hash((tile.tile_id, len(gap_ix)))) % (2**32)
+                        rng = np.random.default_rng(seed)
+                        j_lim = jitter_ratio * f_res
+                        cand_x = np.clip(
+                            gx_coords[gap_ix] + rng.uniform(-j_lim, j_lim, size=len(gap_ix)),
+                            tile.xmin + 1e-4,
+                            tile.xmax - 1e-4,
+                        )
+                        cand_y = np.clip(
+                            gy_coords[gap_iy] + rng.uniform(-j_lim, j_lim, size=len(gap_iy)),
+                            tile.ymin + 1e-4,
+                            tile.ymax - 1e-4,
+                        )
+                    else:
+                        cand_x = gx_coords[gap_ix]
+                        cand_y = gy_coords[gap_iy]
+                    cand_xy = np.column_stack((cand_x, cand_y))
+
+                    try:
+                        tri = Delaunay(tri_xy)
+                    except QhullError as qexc:
+                        print(
+                            f"  [UYARI] tile {tile.tile_id} gap_fill Delaunay atlandi: {qexc}"
+                        )
+                        tri = None
+
+                    if tri is not None:
+                        simplex_idx = tri.find_simplex(cand_xy)
+                        in_tri = simplex_idx >= 0
+                        if np.any(in_tri):
+                            verts = tri.simplices[simplex_idx[in_tri]]
+                            p0, p1, p2 = (
+                                tri_xy[verts[:, 0]],
+                                tri_xy[verts[:, 1]],
+                                tri_xy[verts[:, 2]],
+                            )
+                            z0, z1, z2 = (
+                                tri_z[verts[:, 0]],
+                                tri_z[verts[:, 1]],
+                                tri_z[verts[:, 2]],
+                            )
+                            e0 = np.hypot(p1[:, 0] - p0[:, 0], p1[:, 1] - p0[:, 1])
+                            e1 = np.hypot(p2[:, 0] - p1[:, 0], p2[:, 1] - p1[:, 1])
+                            e2 = np.hypot(p0[:, 0] - p2[:, 0], p0[:, 1] - p2[:, 1])
+                            max_e = np.maximum(np.maximum(e0, e1), e2)
+                            s0 = np.abs(z1 - z0) / np.maximum(e0, 0.05)
+                            s1 = np.abs(z2 - z1) / np.maximum(e1, 0.05)
+                            s2 = np.abs(z0 - z2) / np.maximum(e2, 0.05)
+                            max_s = np.maximum(np.maximum(s0, s1), s2)
+                            z_span = np.maximum(np.maximum(z0, z1), z2) - np.minimum(
+                                np.minimum(z0, z1), z2
+                            )
+
+                            valid_tri = (
+                                (max_e <= max_tri_edge)
+                                & (max_s <= max_tri_slope)
+                                & (z_span <= max_tri_z_span)
+                            )
+                            interp = LinearNDInterpolator(tri, tri_z)
+                            cand_z = interp(cand_xy[in_tri])
+                            ok = valid_tri & (~np.isnan(cand_z))
+                            syn_xy = cand_xy[in_tri][ok]
+                            syn_z = cand_z[ok]
+
+                            if len(syn_xy) > 0:
+                                if has_int:
+                                    ti_med, _ = _fast_grid_mean(
+                                        tix_g, tiy_g, inten[gnd_clean], tnx, tny
+                                    )
+                                    tri_i = ti_med[ty, tx]
+                                    non_paint_tri = tri_i < np.maximum(
+                                        9500.0, float(np.nanmedian(tri_i)) * 1.8
+                                    )
+                                    if non_paint_tri.sum() >= 20:
+                                        color_xy = tri_xy[non_paint_tri]
+                                        color_ty, color_tx = (
+                                            ty[non_paint_tri],
+                                            tx[non_paint_tri],
+                                        )
+                                        color_i = tri_i[non_paint_tri]
+                                    else:
+                                        color_xy, color_ty, color_tx, color_i = (
+                                            tri_xy,
+                                            ty,
+                                            tx,
+                                            tri_i,
+                                        )
+                                else:
+                                    color_xy, color_ty, color_tx, color_i = (
+                                        tri_xy,
+                                        ty,
+                                        tx,
+                                        None,
+                                    )
+
+                                tree_g = cKDTree(color_xy)
+                                k_nn = min(max(1, k_rgb), len(color_xy))
+                                d_nn, i_nn = tree_g.query(syn_xy, k=k_nn)
+                                if k_nn == 1:
+                                    d_nn = d_nn[:, None]
+                                    i_nn = i_nn[:, None]
+                                w_nn = 1.0 / np.maximum(d_nn, 0.05)
+                                w_nn /= w_nn.sum(axis=1, keepdims=True)
+
+                                if color_i is not None:
+                                    syn_int = np.einsum("ij,ij->i", w_nn, color_i[i_nn])
+                                if has_rgb:
+                                    tr_m, _ = _fast_grid_mean(
+                                        tix_g, tiy_g, r[gnd_clean], tnx, tny
+                                    )
+                                    tg_m, _ = _fast_grid_mean(
+                                        tix_g, tiy_g, g[gnd_clean], tnx, tny
+                                    )
+                                    tb_m, _ = _fast_grid_mean(
+                                        tix_g, tiy_g, b[gnd_clean], tnx, tny
+                                    )
+                                    c_rgb = np.column_stack(
+                                        (
+                                            tr_m[color_ty, color_tx],
+                                            tg_m[color_ty, color_tx],
+                                            tb_m[color_ty, color_tx],
+                                        )
+                                    )
+                                    syn_rgb = np.einsum("ij,ijk->ik", w_nn, c_rgb[i_nn])
+                                if has_gps:
+                                    tt_m, _ = _fast_grid_mean(
+                                        tix_g, tiy_g, gps[gnd_clean], tnx, tny
+                                    )
+                                    syn_gps = tt_m[color_ty, color_tx][i_nn[:, 0]]
+
+    n_syn = len(syn_xy)
+    pp_stats["gap_points_added"] = n_syn
+
+    # ------------------------------------------------------------------
+    # STEP 7: Assemble Core Points + Synthetic Points & Write Outputs
+    # ------------------------------------------------------------------
+    core_mask = keep & in_core_bounds
+    n_core = int(core_mask.sum())
+
+    las.classification = cls
+    if has_rgb:
+        las.red = np.clip(np.round(r), 0, 65535).astype(np.uint16)
+        las.green = np.clip(np.round(g), 0, 65535).astype(np.uint16)
+        las.blue = np.clip(np.round(b), 0, 65535).astype(np.uint16)
+
+    out_header = copy.deepcopy(las.header)
+    combined = laspy.ScaleAwarePointRecord.zeros(n_core + n_syn, header=out_header)
+    if n_core > 0:
+        core_pts = las.points[core_mask]
+        combined.array[:n_core] = core_pts.array
+    if n_syn > 0:
+        syn_cls_val = int(gap_cfg.get("synthetic_class", ground_class))
+        new_pts = laspy.ScaleAwarePointRecord.zeros(n_syn, header=out_header)
+        new_pts.x = syn_xy[:, 0]
+        new_pts.y = syn_xy[:, 1]
+        new_pts.z = syn_z
+        new_pts.classification = np.full(n_syn, syn_cls_val, dtype=np.uint8)
+        if hasattr(new_pts, "synthetic"):
+            new_pts.synthetic = np.ones(n_syn, dtype=bool)
+        if hasattr(new_pts, "return_number"):
+            new_pts.return_number = np.ones(n_syn, dtype=np.uint8)
+        if hasattr(new_pts, "number_of_returns"):
+            new_pts.number_of_returns = np.ones(n_syn, dtype=np.uint8)
+        if syn_rgb is not None:
+            new_pts.red = np.clip(np.round(syn_rgb[:, 0]), 0, 65535).astype(np.uint16)
+            new_pts.green = np.clip(np.round(syn_rgb[:, 1]), 0, 65535).astype(np.uint16)
+            new_pts.blue = np.clip(np.round(syn_rgb[:, 2]), 0, 65535).astype(np.uint16)
+        if syn_int is not None:
+            new_pts.intensity = np.clip(np.round(syn_int), 0, 65535).astype(np.uint16)
+        if syn_gps is not None:
+            new_pts.gps_time = syn_gps
+        combined.array[n_core:] = new_pts.array
+
+    out_las = laspy.LasData(out_header)
+    out_las.points = combined
+    out_las.write(tile_path)
+
+    # Optional clean road-only surface output (Class == ground_class, including gap-filled points!)
+    if road_only_tile_path is not None and len(out_las.points) > 0:
+        out_cls = np.asarray(out_las.classification)
+        road_mask = out_cls == ground_class
+        if np.any(road_mask):
+            road_only_tile_path.parent.mkdir(parents=True, exist_ok=True)
+            road_header = copy.deepcopy(out_header)
+            road_las = laspy.LasData(road_header)
+            road_las.points = out_las.points[road_mask]
+            road_las.write(road_only_tile_path)
+
+    stats_meta = (
+        compute_las_stats_metadata(out_las, analysis)
+        if analysis.get("enabled", False)
+        else None
+    )
+    return pp_stats, stats_meta
+
+
+def fill_tile_gaps(
+    tile_path: Path,
+    tile: TileSpec,
+    gap_cfg: Dict[str, Any],
+    strip_buffer: bool = True,
+) -> None:
+    """Backwards-compatible wrapper around postprocess_tile for gap-filling only."""
+    postprocess_tile(
+        tile_path=tile_path,
+        tile=tile,
+        road_cfg={"enabled": False},
+        gap_cfg=gap_cfg,
+        analysis={"enabled": False},
+        strip_buffer=strip_buffer,
+    )
 
 
 def is_strictly_o1_streamable(stages: Sequence[Dict[str, Any]]) -> bool:
@@ -719,7 +1976,6 @@ def check_pdal_streamable(
         p = pdal.Pipeline(json.dumps({"pipeline": list(stages)}))
         return bool(p.streamable)
     except Exception:
-        # Fallback to strict allowlist if python-pdal is unavailable.
         return is_strictly_o1_streamable(stages)
 
 
@@ -753,7 +2009,6 @@ def make_auto_stats_stage(analysis: Dict[str, Any]) -> Dict[str, Any]:
     elif isinstance(enum_dims, list) and enum_dims:
         stage["enumerate"] = ",".join(str(d) for d in enum_dims)
 
-    # PDAL requires count/enumerate dims to be included if dimensions is explicitly restricted.
     if "dimensions" in stage:
         dim_set = [d.strip() for d in stage["dimensions"].split(",") if d.strip()]
         for opt in ("count", "enumerate"):
@@ -789,7 +2044,6 @@ def prepare_direct_stages(
     out_stages = copy.deepcopy(stages)
     coord_changed = has_coord_transform(out_stages)
 
-    # Preserve input header precision/CRS on LAS writers when safe and not overridden.
     for stage in out_stages:
         if stage["type"] == "writers.las":
             Path(stage["filename"]).parent.mkdir(parents=True, exist_ok=True)
@@ -832,7 +2086,6 @@ def prepare_direct_stages(
 
     if analysis.get("enabled", False) and not user_stats_indices:
         auto_stats = make_auto_stats_stage(analysis)
-        # Insert right before the last writer (or at the end if no writers).
         last_writer_idx = None
         for i, s in enumerate(out_stages):
             if s["type"].startswith("writers."):
@@ -924,8 +2177,6 @@ def subdivide_tile(
 
     children: List[TileSpec] = []
 
-    # PDAL's `pdal tile` requires buffer < length / 2.
-    # When buffer >= sub_len / 2, extract each buffered quadrant via streaming filters.crop.
     if buffer < sub_len / 2.0:
         raw_subs = run_pdal_tile_pass(
             pdal_exe=pdal_exe,
@@ -941,7 +2192,6 @@ def subdivide_tile(
         )
 
         for qx, qy, sub_path in raw_subs:
-            # Discard buffer-fringe ghost tiles outside the parent tile's [0..1]x[0..1] core.
             if qx not in (0, 1) or qy not in (0, 1):
                 sub_path.unlink(missing_ok=True)
                 continue
@@ -1021,8 +2271,10 @@ def build_per_tile_pipeline(
     input_is_las: bool,
     writer_output_paths: Dict[int, Path],
     analysis: Dict[str, Any],
+    strip_buffer: bool = True,
+    skip_auto_stats: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Build the PDAL pipeline JSON for a single tile with exact buffer stripping."""
+    """Build the PDAL pipeline JSON for a single tile with optional buffer stripping."""
     use_core_tag = buffer > 0 and coord_changed
     bounds_expr = (
         f"X >= {tile.xmin:.10f} && X < {tile.xmax:.10f} "
@@ -1039,7 +2291,6 @@ def build_per_tile_pipeline(
         stage = copy.deepcopy(orig_stage)
         stype = stage["type"]
 
-        # Replace primary reader with tile reader.
         if stype.startswith("readers.") and not reader_replaced:
             reader_replaced = True
             orig_tag = stage.get("tag")
@@ -1069,7 +2320,6 @@ def build_per_tile_pipeline(
                 tile_stages.append(assign_stage)
             continue
 
-        # Ensure stats only aggregate core points without removing buffer from downstream stages.
         if stype == "filters.stats":
             if buffer > 0:
                 stage["where"] = combine_where(stage.get("where"), core_expr)
@@ -1079,7 +2329,6 @@ def build_per_tile_pipeline(
             tile_stages.append(stage)
             continue
 
-        # Replace each writer with a temporary uncompressed LAS writer for this tile.
         if idx in writer_output_paths:
             temp_out = writer_output_paths[idx]
             temp_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1093,13 +2342,12 @@ def build_per_tile_pipeline(
             if not coord_changed and input_is_las:
                 temp_writer["forward"] = "all"
             else:
-                # Standard mode auto-scale/offset preserves maximum precision for any CRS (incl. EPSG:4326).
                 for axis in ("x", "y", "z"):
                     temp_writer[f"scale_{axis}"] = stage.get(f"scale_{axis}", "auto")
                     temp_writer[f"offset_{axis}"] = stage.get(f"offset_{axis}", "auto")
 
             user_where = stage.get("where")
-            if buffer > 0:
+            if buffer > 0 and strip_buffer:
                 temp_writer["where"] = combine_where(user_where, core_expr)
                 temp_writer["where_merge"] = "true"
             elif user_where:
@@ -1116,8 +2364,7 @@ def build_per_tile_pipeline(
 
         tile_stages.append(stage)
 
-    # Inject automatic analysis stats stage if enabled and user did not include filters.stats.
-    if analysis.get("enabled", False) and user_stats_count == 0:
+    if analysis.get("enabled", False) and user_stats_count == 0 and not skip_auto_stats:
         auto_stats = make_auto_stats_stage(analysis)
         if buffer > 0:
             auto_stats["where"] = core_expr
@@ -1167,12 +2414,10 @@ def compute_global_las_scale_offset(
     off_y = (miny + maxy) / 2.0
     off_z = (minz + maxz) / 2.0
 
-    # Ensure max(|coord - offset| / scale) fits comfortably inside signed 32-bit int (~2.14e9).
     def safe_scale(span: float, candidate: float) -> float:
         min_safe = (span / 2.0) / 1_500_000_000.0 if span > 0 else 1e-4
         base = candidate if math.isfinite(candidate) and candidate > 0 else 1e-4
         scale = max(base, min_safe)
-        # Round up to a clean decimal power if bumped for overflow safety.
         if scale > base:
             exp = math.ceil(math.log10(scale))
             return 10.0 ** exp
@@ -1222,10 +2467,8 @@ def streaming_merge_tiles(
         print(f"  [UYARI] '{out_path.name}' için yazılacak nokta kalmadı (0 nokta).")
         return 0
 
-    # Detect user-created extra dimensions (excluding internal core tag).
     user_extra_dims = get_schema_extra_dims(pdal_exe, env, non_empty[0])
 
-    # Batched intermediate streaming merges if there are many tile files.
     current_files = list(non_empty)
     round_idx = 0
     batch_dir.mkdir(parents=True, exist_ok=True)
@@ -1278,7 +2521,6 @@ def streaming_merge_tiles(
                     old_f.unlink(missing_ok=True)
         current_files = next_files
 
-    # Final merge into the user's configured writer stage.
     final_writer = copy.deepcopy(target_writer)
     final_writer.pop("inputs", None)
     final_writer.pop("where", None)
@@ -1302,14 +2544,12 @@ def streaming_merge_tiles(
             final_writer.setdefault("offset_y", oy)
             final_writer.setdefault("offset_z", oz)
 
-        # Preserve user extra dimensions without leaking INTERNAL_CORE_DIM.
         if user_extra_dims:
             if "extra_dims" not in final_writer or final_writer["extra_dims"] == "all":
                 final_writer["extra_dims"] = ",".join(user_extra_dims)
             if "minor_version" not in final_writer:
                 final_writer["minor_version"] = 4
         elif final_writer.get("extra_dims") == "all":
-            # Avoid accidentally forwarding internal tile tag if no user extra dims exist.
             final_writer.pop("extra_dims", None)
 
     merge_pipe = (
@@ -1348,6 +2588,7 @@ def print_analysis_summary(
     writer_results: Dict[str, int],
     elapsed: float,
     tile_stats: Optional[Dict[str, int]] = None,
+    postprocess_stats: Optional[Dict[str, int]] = None,
 ) -> None:
     print("\n" + "=" * 72)
     print("ANALIZ OZETI")
@@ -1372,6 +2613,15 @@ def print_analysis_summary(
                 if tile_stats.get("skipped")
                 else ""
             )
+        )
+    if postprocess_stats and any(postprocess_stats.values()):
+        print(
+            "Temizlik ozeti  : "
+            f"3D outlier={postprocess_stats.get('outliers_3d_removed', 0):,}, "
+            f"multipath={postprocess_stats.get('multipath_removed', 0):,}, "
+            f"arac={postprocess_stats.get('vehicles_removed', 0):,}, "
+            f"RGB yansima={postprocess_stats.get('rgb_reflections_cleaned', 0):,}, "
+            f"bosluk dolgu=+{postprocess_stats.get('gap_points_added', 0):,}"
         )
     for out_file, pts in writer_results.items():
         print(f"Cikti           : {out_file} ({pts:,} nokta)")
@@ -1436,6 +2686,7 @@ def save_analysis_report(
     stats_groups: Sequence[StatsGroupAccumulator],
     elapsed: float,
     tile_stats: Optional[Dict[str, int]] = None,
+    postprocess_stats: Optional[Dict[str, int]] = None,
 ) -> None:
     report_path.parent.mkdir(parents=True, exist_ok=True)
     payload: Dict[str, Any] = {
@@ -1449,6 +2700,8 @@ def save_analysis_report(
     }
     if tile_stats is not None:
         payload["tiling_summary"] = tile_stats
+    if postprocess_stats is not None and any(postprocess_stats.values()):
+        payload["postprocess_summary"] = postprocess_stats
 
     with report_path.open("w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
@@ -1509,8 +2762,10 @@ def run_tiled_mode(
     stages: List[Dict[str, Any]],
     tiling: Dict[str, Any],
     analysis: Dict[str, Any],
+    gap_fill: Dict[str, Any],
+    road_cleanup: Dict[str, Any],
     temp_root: Path,
-) -> Tuple[List[StatsGroupAccumulator], Dict[str, int], Dict[str, int]]:
+) -> Tuple[List[StatsGroupAccumulator], Dict[str, int], Dict[str, int], Dict[str, int]]:
     tile_size = float(tiling["tile_size"])
     buffer = float(tiling.get("buffer", 0.0))
     max_points_per_tile = int(tiling.get("max_points_per_tile", 2_000_000))
@@ -1532,7 +2787,6 @@ def run_tiled_mode(
         i for i, s in enumerate(working_stages) if s["type"].startswith("readers.")
     ]
 
-    # If multiple readers exist, stream-merge them first into one combined temp LAS.
     if len(reader_indices) > 1:
         print(
             f"Coklu girdi ({len(reader_indices)} dosya) akis modunda birlestiriliyor..."
@@ -1561,7 +2815,6 @@ def run_tiled_mode(
             env=env,
             stdin_text=json.dumps({"pipeline": combine_pipe}),
         )
-        # Keep only a single placeholder reader and drop leading filters.merge if present.
         first_reader = {"type": "readers.las", "filename": str(combined_input)}
         new_stages: List[Dict[str, Any]] = [first_reader]
         dropped_initial_merge = False
@@ -1582,11 +2835,25 @@ def run_tiled_mode(
     bounds = summary.get("bounds")
     input_is_las = bool(summary.get("is_las"))
     coord_changed = has_coord_transform(working_stages)
+    use_road_cleanup = bool(road_cleanup.get("enabled", False)) and not coord_changed
+    use_gap_fill = bool(gap_fill.get("enabled", False)) and not coord_changed
+    use_postprocess = use_road_cleanup or use_gap_fill
     reader_cli_args = build_tile_cli_reader_args(reader_stage)
+
+    if (gap_fill.get("enabled", False) or road_cleanup.get("enabled", False)) and coord_changed:
+        print(
+            "  [UYARI] Koordinat donusumu aktif oldugu icin road_cleanup / gap_fill atlandi."
+        )
 
     writer_indices = [
         i for i, s in enumerate(working_stages) if s["type"].startswith("writers.")
     ]
+    primary_writer_idx = writer_indices[0] if writer_indices else None
+    road_only_out_path = (
+        Path(str(road_cleanup["road_only_output"]))
+        if (use_postprocess and road_cleanup.get("road_only_output") and primary_writer_idx is not None)
+        else None
+    )
 
     if bounds:
         origin_x = float(math.floor(bounds["minx"]))
@@ -1611,8 +2878,6 @@ def run_tiled_mode(
     for d in (raw_tile_dir, sub_tile_dir, results_dir, meta_dir, batch_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Hierarchical coarse->fine tiling when the grid has too many cells for one pass
-    # OR when buffer >= tile_size / 2 (which PDAL's `pdal tile` rejects directly).
     need_crop_fine = buffer >= tile_size / 2.0
     coarse_factor = 1
     if est_cells > max_tiles_per_pass or need_crop_fine:
@@ -1685,14 +2950,21 @@ def run_tiled_mode(
         coarse_tiles = []
         print(f"Tiling tamamlandi: {len(direct_tiles)} aktif tile olusturuldu.")
 
-    # Prepare stats accumulators and per-writer result file tracking.
     stats_accumulators: Optional[List[StatsGroupAccumulator]] = None
     writer_tile_outputs: Dict[int, List[Path]] = {w_idx: [] for w_idx in writer_indices}
+    road_only_tile_outputs: List[Path] = []
     tile_counters = {
         "processed": 0,
         "subdivided": 0,
         "oom_retries": 0,
         "skipped": 0,
+    }
+    postprocess_counters = {
+        "outliers_3d_removed": 0,
+        "multipath_removed": 0,
+        "vehicles_removed": 0,
+        "rgb_reflections_cleaned": 0,
+        "gap_points_added": 0,
     }
     lock = threading.Lock()
     t_proc_start = time.time()
@@ -1729,7 +3001,6 @@ def run_tiled_mode(
         )
 
     def expand_dense_tiles(initial_specs: Sequence[TileSpec]) -> List[TileSpec]:
-        """Recursively split any tile exceeding max_points_per_tile before running filters."""
         ready: List[TileSpec] = []
         queue: deque[TileSpec] = deque(initial_specs)
         while queue:
@@ -1767,10 +3038,17 @@ def run_tiled_mode(
 
     def process_single_tile_with_oom_fallback(
         spec: TileSpec,
-    ) -> Tuple[Dict[int, List[Path]], List[Tuple[List[str], List[Dict[str, Any]]]], int]:
-        """Process one tile; if it hits an OOM error, automatically subdivide and retry."""
+    ) -> Tuple[
+        Dict[int, List[Path]],
+        List[Path],
+        List[Tuple[List[str], List[Dict[str, Any]]]],
+        int,
+        Dict[str, int],
+    ]:
         local_outputs: Dict[int, List[Path]] = {w_idx: [] for w_idx in writer_indices}
+        local_road_outputs: List[Path] = []
         local_stats_batches: List[Tuple[List[str], List[Dict[str, Any]]]] = []
+        local_pp_totals: Dict[str, int] = {k: 0 for k in postprocess_counters}
         processed_count = 0
 
         pending: deque[TileSpec] = deque([spec])
@@ -1787,6 +3065,11 @@ def run_tiled_mode(
                 w_idx: results_dir / f"w{w_pos}" / f"tile_{cur.tile_id}.las"
                 for w_pos, w_idx in enumerate(writer_indices)
             }
+            tile_road_path = (
+                results_dir / "road_only" / f"tile_{cur.tile_id}.las"
+                if road_only_out_path is not None
+                else None
+            )
             tile_meta_path = meta_dir / f"meta_{cur.tile_id}.json"
 
             tile_pipe, labels = build_per_tile_pipeline(
@@ -1797,13 +3080,14 @@ def run_tiled_mode(
                 input_is_las=input_is_las,
                 writer_output_paths=tile_out_map,
                 analysis=analysis,
+                strip_buffer=not use_postprocess,
+                skip_auto_stats=use_postprocess,
             )
 
             cli_args = ["pipeline", "--stdin"]
             if labels:
                 cli_args.extend(["--metadata", str(tile_meta_path)])
             if coord_changed:
-                # Standard mode ensures accurate auto-scale/offset on reprojected tiles.
                 cli_args.append("--nostream")
 
             try:
@@ -1813,13 +3097,48 @@ def run_tiled_mode(
                     env=env,
                     stdin_text=json.dumps({"pipeline": tile_pipe}),
                 )
-            except PdalExecutionError as exc:
-                # Clean up partial outputs from failed attempt.
+
+                cur_stats_labels: List[str] = []
+                cur_stats_items: List[Dict[str, Any]] = []
+                if labels and tile_meta_path.exists():
+                    meta_json = json.loads(tile_meta_path.read_text(encoding="utf-8"))
+                    cur_stats_labels.extend(labels)
+                    cur_stats_items.extend(extract_stats_list_from_metadata(meta_json))
+
+                cur_pp_stats: Dict[str, int] = {k: 0 for k in postprocess_counters}
+                for w_idx, out_p in tile_out_map.items():
+                    if not out_p.exists():
+                        continue
+                    if use_postprocess:
+                        r_path = tile_road_path if (w_idx == primary_writer_idx) else None
+                        pp_s, post_meta = postprocess_tile(
+                            tile_path=out_p,
+                            tile=cur,
+                            road_cfg=road_cleanup if use_road_cleanup else {"enabled": False},
+                            gap_cfg=gap_fill if use_gap_fill else {"enabled": False},
+                            analysis=analysis if (w_idx == primary_writer_idx and not labels) else {"enabled": False},
+                            strip_buffer=(buffer > 0),
+                            origin_x=origin_x,
+                            origin_y=origin_y,
+                            road_only_tile_path=r_path,
+                        )
+                        if w_idx == primary_writer_idx:
+                            for k, v in pp_s.items():
+                                cur_pp_stats[k] = cur_pp_stats.get(k, 0) + int(v)
+                            if post_meta is not None:
+                                cur_stats_labels.append("analysis.stats")
+                                cur_stats_items.append(post_meta)
+            except (PdalExecutionError, MemoryError) as exc:
                 for p in tile_out_map.values():
                     p.unlink(missing_ok=True)
+                if tile_road_path is not None:
+                    tile_road_path.unlink(missing_ok=True)
                 tile_meta_path.unlink(missing_ok=True)
 
-                if exc.is_oom and cur.edge_length > min_tile_size:
+                is_oom = isinstance(exc, MemoryError) or (
+                    isinstance(exc, PdalExecutionError) and exc.is_oom
+                )
+                if is_oom and cur.edge_length > min_tile_size:
                     with lock:
                         tile_counters["oom_retries"] += 1
                     print(
@@ -1854,24 +3173,32 @@ def run_tiled_mode(
                     f"Y:[{cur.ymin:.2f},{cur.ymax:.2f}], {pts:,} nokta) islenirken hata: {exc}"
                 ) from exc
 
-            # Collect stats metadata immediately and delete temp metadata file.
-            if labels and tile_meta_path.exists():
-                meta_json = json.loads(tile_meta_path.read_text(encoding="utf-8"))
-                extracted = extract_stats_list_from_metadata(meta_json)
-                local_stats_batches.append((labels, extracted))
-                if not keep_temp:
-                    tile_meta_path.unlink(missing_ok=True)
+            if tile_meta_path.exists() and not keep_temp:
+                tile_meta_path.unlink(missing_ok=True)
+
+            if cur_stats_labels:
+                local_stats_batches.append((cur_stats_labels, cur_stats_items))
+            for k, v in cur_pp_stats.items():
+                local_pp_totals[k] += v
 
             for w_idx, out_p in tile_out_map.items():
                 if out_p.exists():
                     local_outputs[w_idx].append(out_p)
+            if tile_road_path is not None and tile_road_path.exists():
+                local_road_outputs.append(tile_road_path)
 
             if not keep_temp:
                 cur.path.unlink(missing_ok=True)
 
             processed_count += 1
 
-        return local_outputs, local_stats_batches, processed_count
+        return (
+            local_outputs,
+            local_road_outputs,
+            local_stats_batches,
+            processed_count,
+            local_pp_totals,
+        )
 
     def run_tile_batch(specs: List[TileSpec], batch_label: str = "") -> None:
         nonlocal stats_accumulators
@@ -1884,8 +3211,10 @@ def run_tiled_mode(
             spec: TileSpec,
             t0: float,
             local_outputs: Dict[int, List[Path]],
+            local_road_outputs: List[Path],
             local_stats_batches: List[Tuple[List[str], List[Dict[str, Any]]]],
             processed_count: int,
+            local_pp_totals: Dict[str, int],
         ) -> None:
             nonlocal done, stats_accumulators
             with lock:
@@ -1893,6 +3222,10 @@ def run_tiled_mode(
                 tile_counters["processed"] += processed_count
                 for w_idx, paths in local_outputs.items():
                     writer_tile_outputs[w_idx].extend(paths)
+                if local_road_outputs:
+                    road_only_tile_outputs.extend(local_road_outputs)
+                for k, v in local_pp_totals.items():
+                    postprocess_counters[k] += v
                 for labels, extracted in local_stats_batches:
                     if stats_accumulators is None:
                         stats_accumulators = [
@@ -1989,7 +3322,6 @@ def run_tiled_mode(
                     tile_ext=tile_ext,
                     input_is_las=True,
                 )
-                # Filter out buffer-fringe ghost fine tiles belonging to neighboring coarse cells.
                 for ix, iy, fp in fine_tuples:
                     if (
                         ix_min <= ix < ix_max
@@ -2014,7 +3346,6 @@ def run_tiled_mode(
         print(f"Islenecek toplam tile sayisi: {len(ready_specs)} (workers={max_workers})")
         run_tile_batch(ready_specs)
 
-    # Stream-merge each writer's processed tile outputs into its final target file.
     writer_results: Dict[str, int] = {}
     for w_pos, w_idx in enumerate(writer_indices):
         target_writer = working_stages[w_idx]
@@ -2036,11 +3367,34 @@ def run_tiled_mode(
         )
         writer_results[str(out_name)] = merged_pts
 
-    return stats_accumulators or [], writer_results, tile_counters
+    if road_only_out_path is not None and road_only_tile_outputs:
+        road_writer: Dict[str, Any] = {
+            "type": "writers.las",
+            "filename": str(road_only_out_path),
+            "compression": road_only_out_path.suffix.lower() == ".laz",
+        }
+        print(
+            f"Temiz yol yuzeyi birlestiriliyor ({len(road_only_tile_outputs)} tile -> {road_only_out_path.name}, akis modu)..."
+        )
+        road_pts = streaming_merge_tiles(
+            pdal_exe=pdal_exe,
+            env=env,
+            tile_files=road_only_tile_outputs,
+            target_writer=road_writer,
+            batch_size=merge_batch_size,
+            batch_dir=batch_dir / "road_only",
+            coord_changed=coord_changed,
+            input_is_las=input_is_las,
+            keep_temp=keep_temp,
+        )
+        writer_results[str(road_only_out_path)] = road_pts
+
+    return stats_accumulators or [], writer_results, tile_counters, postprocess_counters
 
 
 def main(config_override: Optional[Path] = None) -> None:
     t_start = time.time()
+    ensure_conda_dll_dirs()
     config_path = (
         config_override.resolve()
         if config_override is not None
@@ -2053,11 +3407,12 @@ def main(config_override: Optional[Path] = None) -> None:
     if not config_path.is_file():
         raise FileNotFoundError(f"Konfigurasyon dosyasi bulunamadi: {config_path}")
 
-    stages, tiling, analysis = load_and_normalize_config(config_path)
+    stages, tiling, analysis, gap_fill, road_cleanup = load_and_normalize_config(
+        config_path
+    )
     pdal_exe = find_pdal_executable()
     env = build_pdal_env(pdal_exe)
 
-    # Validate input files exist and inspect input summary.
     readers = [s for s in stages if s["type"].startswith("readers.")]
     input_files: List[str] = []
     total_input_points = 0
@@ -2079,6 +3434,9 @@ def main(config_override: Optional[Path] = None) -> None:
 
     tiling_enabled = tiling.get("enabled", True)
     auto_stream = bool(tiling.get("auto_stream", True))
+    gap_fill_enabled = bool(gap_fill.get("enabled", False))
+    road_cleanup_enabled = bool(road_cleanup.get("enabled", False))
+    postprocess_enabled = gap_fill_enabled or road_cleanup_enabled
     o1_streamable = is_strictly_o1_streamable(stages) and check_pdal_streamable(
         pdal_exe, env, stages
     )
@@ -2093,7 +3451,10 @@ def main(config_override: Optional[Path] = None) -> None:
     temp_dir_obj = None
     if keep_temp:
         temp_root = Path(
-            tempfile.mkdtemp(prefix="pdal_run_", dir=str(base_temp_parent) if base_temp_parent else None)
+            tempfile.mkdtemp(
+                prefix="pdal_run_",
+                dir=str(base_temp_parent) if base_temp_parent else None,
+            )
         )
         print(f"Gecici dizin (korunacak): {temp_root}")
     else:
@@ -2105,8 +3466,13 @@ def main(config_override: Optional[Path] = None) -> None:
 
     try:
         tile_stats: Optional[Dict[str, int]] = None
+        postprocess_stats: Optional[Dict[str, int]] = None
 
         if not tiling_enabled:
+            if postprocess_enabled:
+                print(
+                    "  [UYARI] tiling.enabled=false iken road_cleanup / gap_fill adimlari calismaz."
+                )
             can_stream = check_pdal_streamable(pdal_exe, env, stages)
             mode = "direct-stream" if can_stream else "direct-standard"
             print(f"Calisma modu: {mode} (tiling kapali)")
@@ -2119,7 +3485,7 @@ def main(config_override: Optional[Path] = None) -> None:
                 use_stream=can_stream,
                 temp_root=temp_root,
             )
-        elif auto_stream and o1_streamable:
+        elif auto_stream and o1_streamable and not postprocess_enabled:
             mode = "auto-stream (O(1) RAM)"
             print(
                 "Calisma modu: auto-stream (tum stage'ler sabit bellek akisini destekliyor; "
@@ -2135,13 +3501,20 @@ def main(config_override: Optional[Path] = None) -> None:
                 temp_root=temp_root,
             )
         else:
-            mode = "tiled-streaming"
-            stats_groups, writer_results, tile_stats = run_tiled_mode(
+            extras = []
+            if road_cleanup_enabled:
+                extras.append("road_cleanup")
+            if gap_fill_enabled:
+                extras.append("gap_fill")
+            mode = "tiled-streaming+" + "+".join(extras) if extras else "tiled-streaming"
+            stats_groups, writer_results, tile_stats, postprocess_stats = run_tiled_mode(
                 pdal_exe=pdal_exe,
                 env=env,
                 stages=stages,
                 tiling=tiling,
                 analysis=analysis,
+                gap_fill=gap_fill,
+                road_cleanup=road_cleanup,
                 temp_root=temp_root,
             )
 
@@ -2153,6 +3526,7 @@ def main(config_override: Optional[Path] = None) -> None:
             writer_results=writer_results,
             elapsed=elapsed,
             tile_stats=tile_stats,
+            postprocess_stats=postprocess_stats,
         )
 
         report_file = analysis.get("report_file")
@@ -2168,6 +3542,7 @@ def main(config_override: Optional[Path] = None) -> None:
                 stats_groups=stats_groups,
                 elapsed=elapsed,
                 tile_stats=tile_stats,
+                postprocess_stats=postprocess_stats,
             )
     finally:
         if temp_dir_obj is not None:

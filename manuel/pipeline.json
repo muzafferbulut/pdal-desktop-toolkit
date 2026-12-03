@@ -3,22 +3,100 @@
     "enabled": true,
     "tile_size": 50,
     "buffer": 10,
-    "max_points_per_tile": 2000000,
+    "max_points_per_tile": 3000000,
     "min_tile_size": 5,
     "max_tiles_per_pass": 150,
     "merge_batch_size": 150,
     "auto_stream": true,
-    "max_workers": 1,
+    "max_workers": 2,
     "tile_compression": false,
     "on_tile_error": "fail",
     "temp_dir": null,
     "keep_temp": false
   },
+  "road_cleanup": {
+    "enabled": true,
+    "ground_class": 2,
+    "voxel_outlier": {
+      "enabled": true,
+      "voxel_size": 0.45,
+      "min_neighbors": 5
+    },
+    "multipath": {
+      "enabled": true,
+      "grid_resolution": 0.5,
+      "column_drop_threshold": 0.25,
+      "column_min_points": 8,
+      "pocket_drop_threshold": 0.3,
+      "pocket_max_area": 15.0
+    },
+    "vehicle_removal": {
+      "enabled": true,
+      "use_temporal": true,
+      "temporal_cell_size": 0.4,
+      "temporal_min_gap_seconds": 10.0,
+      "temporal_min_hag": 0.35,
+      "voxel_size": 0.3,
+      "upper_min_hag": 0.95,
+      "min_height": 1.05,
+      "max_height": 4.3,
+      "max_base_hag": 1.2,
+      "min_area": 0.35,
+      "max_area": 48.0,
+      "max_width": 3.8,
+      "max_length": 16.0,
+      "max_ground_slope": 0.22,
+      "footprint_dilation_cells": 1,
+      "lower_clean_min_hag": 0.1
+    },
+    "rgb_reflection_cleaning": {
+      "enabled": true,
+      "max_ground_slope": 0.12,
+      "max_ground_hag": 0.12,
+      "bg_cell_size": 1.0,
+      "bg_median_radius": 5,
+      "lane_intensity_min": 9500.0,
+      "lane_intensity_ratio": 1.85,
+      "chroma_delta": 0.095,
+      "dark_luma_delta": -0.075,
+      "bright_luma_delta": 0.1,
+      "color_dist_threshold": 0.15,
+      "penumbra_dilation_m": 0.45,
+      "penumbra_dark_luma_delta": -0.035,
+      "penumbra_bright_luma_delta": 0.055,
+      "penumbra_chroma_delta": 0.065,
+      "clean_stripe_chroma_delta": 0.15,
+      "k_neighbors": 8
+    },
+    "classify_vegetation": {
+      "enabled": true,
+      "exg_threshold": 0.065,
+      "green_red_margin": 0.025,
+      "green_blue_margin": 0.03,
+      "low_max_hag": 0.5,
+      "med_max_hag": 2.0
+    },
+    "road_only_output": null
+  },
+  "gap_fill": {
+    "enabled": true,
+    "grid_resolution": 0.08,
+    "tin_resolution": 0.2,
+    "min_gap_distance": 0.3,
+    "max_gap_distance": 5.0,
+    "max_triangle_edge": 11.0,
+    "max_triangle_slope": 0.28,
+    "max_triangle_z_span": 0.8,
+    "jitter_ratio": 0.22,
+    "rgb_k_neighbors": 6,
+    "ground_class": 2,
+    "synthetic_class": 2
+  },
   "analysis": {
     "enabled": true,
     "report_file": "analysis_report.json",
     "dimensions": null,
-    "count": "Classification"
+    "count": "Classification,Synthetic"
   },
   "pipeline": [
     {
@@ -26,15 +104,26 @@
       "filename": "data.laz"
     },
     {
+      "type": "filters.assign",
+      "value": "Classification = 0"
+    },
+    {
+      "type": "filters.elm",
+      "cell": 1.0,
+      "threshold": 0.35,
+      "class": 7
+    },
+    {
+      "type": "filters.range",
+      "limits": "Classification![7:7]"
+    },
+    {
       "type": "filters.smrf",
       "cell": 0.5,
       "slope": 0.2,
       "threshold": 0.15,
-      "window": 18.0
-    },
-    {
-      "type": "filters.range",
-      "limits": "Classification[2:2]"
+      "scalar": 1.25,
+      "window": 10.0
     },
     {
       "type": "writers.las",
