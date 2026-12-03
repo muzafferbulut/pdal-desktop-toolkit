@@ -1,17 +1,23 @@
+import json
+
+from PyQt5.QtGui import QFontDatabase
 from PyQt5.QtWidgets import (
+    QAbstractItemView,
     QDialog,
-    QVBoxLayout,
-    QTabWidget,
+    QDialogButtonBox,
+    QHeaderView,
     QTableWidget,
     QTableWidgetItem,
-    QHeaderView,
+    QTabWidget,
     QTextEdit,
-    QDialogButtonBox,
+    QVBoxLayout,
     QWidget,
 )
+
+from core.logger import get_logger
 from core.render_utils import RenderUtils
-from PyQt5.QtGui import QFont
-import json
+
+_log = get_logger("ui.stats_result_dialog")
 
 
 class StatsResultDialog(QDialog):
@@ -55,6 +61,7 @@ class StatsResultDialog(QDialog):
         self.tab_dimensions.setLayout(layout)
 
         table = QTableWidget()
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         columns = ["Name", "Min", "Max", "Average", "StdDev", "Variance"]
         table.setColumnCount(len(columns))
         table.setHorizontalHeaderLabels(columns)
@@ -77,8 +84,8 @@ class StatsResultDialog(QDialog):
                 table.setItem(row, 3, QTableWidgetItem(f"{float(avg_val):.4f}"))
                 table.setItem(row, 4, QTableWidgetItem(f"{float(std_val):.4f}"))
                 table.setItem(row, 5, QTableWidgetItem(f"{float(var_val):.4f}"))
-            except Exception as e:
-                print(f"Error parsing row {row}: {e}")
+            except (ValueError, TypeError) as exc:
+                _log.warning("Failed to parse statistic row %d (%s): %s", row, name, exc)
 
         layout.addWidget(table)
 
@@ -87,6 +94,7 @@ class StatsResultDialog(QDialog):
         self.tab_classes.setLayout(layout)
 
         table = QTableWidget()
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setColumnCount(3)
         table.setHorizontalHeaderLabels(["Class ID", "Count", "Percentage"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -99,23 +107,25 @@ class StatsResultDialog(QDialog):
         if class_stat and "counts" in class_stat:
             counts = class_stat["counts"]
             table.setRowCount(len(counts))
-            total_points = class_stat.get("count", 1)
+            total_points = float(class_stat.get("count", 0) or 0)
 
             for row, item in enumerate(counts):
                 try:
-                    parts = item.split("/")
+                    parts = str(item).split("/")
+                    if len(parts) != 2:
+                        continue
                     class_id = parts[0]
                     count = int(float(parts[1]))
-                    percent = (count / total_points) * 100
+                    percent = (count / total_points) * 100.0 if total_points > 0 else 0.0
 
                     label = RenderUtils.get_label(class_id)
                     display_text = f"{class_id} ({label})"
 
                     table.setItem(row, 0, QTableWidgetItem(display_text))
                     table.setItem(row, 1, QTableWidgetItem(f"{count:,}"))
-                    table.setItem(row, 2, QTableWidgetItem(f"%{percent:.2f}"))
-                except:
-                    pass
+                    table.setItem(row, 2, QTableWidgetItem(f"{percent:.2f}%"))
+                except (ValueError, TypeError, ZeroDivisionError) as exc:
+                    _log.warning("Failed to parse classification entry %r: %s", item, exc)
 
         layout.addWidget(table)
 
@@ -124,6 +134,6 @@ class StatsResultDialog(QDialog):
         self.tab_json.setLayout(layout)
         text_edit = QTextEdit()
         text_edit.setReadOnly(True)
-        text_edit.setFont(QFont("Consolas", 10))
+        text_edit.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
         text_edit.setText(json.dumps(self.stats_data, indent=4))
         layout.addWidget(text_edit)

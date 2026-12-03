@@ -1,16 +1,19 @@
 from PyQt5.QtWidgets import (
-    QMainWindow,
-    QWidget,
     QAction,
-    QPlainTextEdit,
+    QActionGroup,
     QDockWidget,
-    QTabWidget,
     QFileDialog,
-    QProgressBar,
+    QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QTabWidget,
+    QWidget,
 )
-from PyQt5.QtGui import QIcon, QColor, QTextCharFormat, QTextCursor
+from PyQt5.QtGui import QCloseEvent, QColor, QTextCharFormat, QTextCursor
 from core.application_controller import ApplicationController
+from ui.icon_provider import get_icon
 from ui.stats_result_dialog import StatsResultDialog
 from ui.data_sources_panel import DataSourcesPanel
 from ui.tab_viewers import GISMapView, ThreeDView
@@ -24,10 +27,9 @@ from ui.toolbox_panel import ToolboxPanel
 from ui.merge_dialog import MergeDialog
 from ui.model_dialog import ModelDialog
 from ui.crop_dialog import CropDialog
-from PyQt5.QtGui import QCloseEvent
 from core.logger import Logger
 from typing import Optional
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt
 from ui.volume_dialog import VolumeDialog
 from ui.contour_dialog import ContourDialog
 import os
@@ -44,25 +46,29 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.logger = app_logger
         self.controller = controller
-        self.setWindowTitle("Pdal Desktop Toolkit")
-        self.setWindowIcon(QIcon("ui/resources/icons/app.png"))
+        self.setWindowTitle("PDAL Desktop Toolkit")
+        self.setWindowIcon(get_icon("app.png"))
         self.setGeometry(100, 100, 1200, 800)
+        self.setAcceptDrops(True)
         self.settings_manager = SettingsManager()
         self._setup_ui()
         self._restore_settings()
 
-        self.resize_timer = QTimer()
-        self.resize_timer.setSingleShot(True)
-        self.resize_timer.timeout.connect(self._actual_resize_handler)
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile() and url.toLocalFile().lower().endswith((".las", ".laz")):
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
 
-    def resize_event(self, event):
-        self.resize_timer.start(200)
-        super().resizeEvent(event)
-
-    def _actual_resize_handler(self):
-        if hasattr(self, "three_d_view") and self.three_d_view.plotter:
-            self.three_d_view.plotter.setUpdatesEnabled(True)
-            self.three_d_view.plotter.render()
+    def dropEvent(self, event):
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                path = url.toLocalFile()
+                if path.lower().endswith((".las", ".laz")):
+                    self.progressBar.show()
+                    self.controller.start_file_loading(path)
 
     def _setup_ui(self):
         central_widget = QWidget()
@@ -74,9 +80,8 @@ class MainWindow(QMainWindow):
         self._setup_toolbox_panel()
         self._create_status_bar()
 
-        ThemeManager.apply_theme("Light Theme")
-
         self.controller.progress_update_signal.connect(self._handle_progress)
+        self.controller.busy_changed_signal.connect(self._handle_busy_changed)
         self.controller.log_error_signal.connect(self._handle_controller_error)
         self.controller.log_info_signal.connect(self._handle_controller_info)
         self.controller.ui_status_message_signal.connect(self.statusBar().showMessage)
@@ -85,9 +90,7 @@ class MainWindow(QMainWindow):
             self._handle_controller_file_load
         )
         self.controller.file_removed_signal.connect(self._handle_controller_file_remove)
-        self.controller.stage_added_signal.connect(
-            self.data_sources_panel.add_stage_node
-        )
+        self.controller.stage_added_signal.connect(self._on_stage_added)
         self.controller.render_data_signal.connect(self._handle_render_data)
         self.controller.draw_bbox_signal.connect(self._handle_draw_bbox)
         self.controller.clear_views_signal.connect(self._handle_clear_views)
@@ -101,62 +104,57 @@ class MainWindow(QMainWindow):
         self.controller.zoom_map_only_signal.connect(self.map_view.zoom_only)
         self.controller.focus_3d_mesh_signal.connect(self.three_d_view.zoom_to_mesh)
 
-        self.action_open_file = QAction(
-            QIcon("ui/resources/icons/open.png"), "Open File", self
-        )
+        self.action_open_file = QAction(get_icon("open.png"), "Open File", self)
         self.action_open_file.setShortcut("Ctrl+O")
+        self.action_open_file.setToolTip("Open point cloud file (Ctrl+O)")
         self.action_open_file.setStatusTip("Open point cloud file (Ctrl+O).")
         self.action_open_file.triggered.connect(self._open_file_dialog)
 
-        self.action_export_layer = QAction(
-            QIcon("ui/resources/icons/export.png"), "Export Layer", self
-        )
-        self.action_volume_tool = QAction(
-        QIcon("ui/resources/icons/volume.png"), "Calculate Volume", self 
-        )
-        self.action_volume_tool.setStatusTip("Calculate volume relative to a base height")
-        self.action_volume_tool.triggered.connect(self._on_toolbar_volume)
+        self.action_export_layer = QAction(get_icon("export.png"), "Export Layer", self)
         self.action_export_layer.setShortcut("Ctrl+E")
-        self.action_export_layer.setStatusTip("Export selected layer to LAS/LAZ.")
+        self.action_export_layer.setToolTip("Export selected layer to LAS/LAZ (Ctrl+E)")
+        self.action_export_layer.setStatusTip("Export selected layer to LAS/LAZ (Ctrl+E).")
         self.action_export_layer.triggered.connect(self._on_toolbar_export_layer)
 
-        self.action_section_view = QAction(
-            QIcon("ui/resources/icons/profile_tool.png"), "Profile Tool", self
-        )
+        self.action_volume_tool = QAction(get_icon("volume.png"), "Calculate Volume", self)
+        self.action_volume_tool.setToolTip("Calculate volume relative to a base height")
+        self.action_volume_tool.setStatusTip("Calculate volume relative to a base height.")
+        self.action_volume_tool.triggered.connect(self._on_toolbar_volume)
 
+        self.action_section_view = QAction(get_icon("profile_tool.png"), "Profile Tool", self)
         self.action_section_view.setCheckable(True)
-        self.action_section_view.setStatusTip("Enable/Disable Section Clipping")
+        self.action_section_view.setToolTip("Enable/Disable Elevation Profile Tool")
+        self.action_section_view.setStatusTip("Enable/Disable Elevation Profile Tool.")
         self.action_section_view.triggered.connect(self._on_toolbar_section)
 
         self.action_save_pipeline = QAction(
-            QIcon("ui/resources/icons/save_pipeline.png"), "Save Pipeline...", self
+            get_icon("save_pipeline.png"), "Save Pipeline...", self
         )
         self.action_save_pipeline.setShortcut("Ctrl+P")
+        self.action_save_pipeline.setToolTip("Save active pipeline (Ctrl+P)")
         self.action_save_pipeline.setStatusTip("Save active pipeline (Ctrl+P).")
         self.action_save_pipeline.triggered.connect(self._on_toolbar_save_pipeline)
 
         self.action_save_metadata = QAction(
-            QIcon("ui/resources/icons/metadata.png"), "Save Full Metadata", self
+            get_icon("metadata.png"), "Save Full Metadata", self
         )
+        self.action_save_metadata.setToolTip("Save metadata to JSON")
         self.action_save_metadata.setStatusTip("Save metadata to JSON.")
         self.action_save_metadata.triggered.connect(self._on_toolbar_save_metadata)
 
-        self.action_batch_process = QAction(
-            QIcon("ui/resources/icons/batch.png"), "Batch Process", self
-        )
-
-        self.action_contour = QAction(
-        QIcon("ui/resources/icons/contour.png"), "Contour Lines", self 
-        )
-        self.action_contour.setStatusTip("Generate contour lines (isohypses)")
-        self.action_contour.triggered.connect(self._on_toolbar_contour)
-        self.action_batch_process.setStatusTip("Run multiple tools in sequence.")
+        self.action_batch_process = QAction(get_icon("batch.png"), "Batch Process", self)
+        self.action_batch_process.setShortcut("Ctrl+B")
+        self.action_batch_process.setToolTip("Run multiple tools in sequence (Ctrl+B)")
+        self.action_batch_process.setStatusTip("Run multiple tools in sequence (Ctrl+B).")
         self.action_batch_process.triggered.connect(self._open_batch_dialog)
 
-        self.action_about = QAction(
-            QIcon("ui/resources/icons/about.png"), "About", self
-        )
-        self.action_about.setStatusTip("About")
+        self.action_contour = QAction(get_icon("contour.png"), "Contour Lines", self)
+        self.action_contour.setToolTip("Generate contour lines (isohypses)")
+        self.action_contour.setStatusTip("Generate contour lines (isohypses).")
+        self.action_contour.triggered.connect(self._on_toolbar_contour)
+
+        self.action_about = QAction(get_icon("about.png"), "About", self)
+        self.action_about.setStatusTip("About PDAL Desktop Toolkit.")
         self.action_about.triggered.connect(self._open_about)
 
         self.file_toolbar = self.addToolBar("Toolbar")
@@ -205,17 +203,30 @@ class MainWindow(QMainWindow):
         self.help_menu = menu_bar.addMenu("Help")
         self.help_menu.addAction(self.action_about)
 
-        self.action_db_manager = QAction(
-            QIcon("ui/resources/icons/database.png"), "DB Manager", self
-        )
+        self.action_db_manager = QAction(get_icon("database.png"), "DB Manager", self)
         self.action_db_manager.setToolTip("Manage Database Connections")
         self.action_db_manager.triggered.connect(self._open_db_manager)
         self.file_toolbar.addAction(self.action_db_manager)
 
+    def _on_stage_added(self, file_path: str, stage_name: str, stage_details: str):
+        self.data_sources_panel.add_stage_node(file_path, stage_name, stage_details)
+        self._update_window_title()
+
+    def _update_window_title(self):
+        suffix = " *" if self.controller.has_unsaved_changes() else ""
+        self.setWindowTitle(f"PDAL Desktop Toolkit{suffix}")
+
     def _open_db_manager(self):
         if not hasattr(self, "db_manager_dlg") or self.db_manager_dlg is None:
-            self.db_manager_dlg = DbManagerDialog(self.controller.data_controller, self)
+            self.db_manager_dlg = DbManagerDialog(
+                self.controller.data_controller,
+                self,
+                repository=self.controller.repository,
+                task_manager=self.controller.task_manager,
+            )
         self.db_manager_dlg.show()
+        self.db_manager_dlg.raise_()
+        self.db_manager_dlg.activateWindow()
 
     def _get_active_layer_path(self) -> Optional[str]:
         path = self.data_sources_panel.get_selected_file_path()
@@ -259,16 +270,25 @@ class MainWindow(QMainWindow):
         dialog = VolumeDialog(min_z, max_z, self)
         if dialog.exec_():
             base_z = dialog.get_base_height()
-            volume, area = self.three_d_view.calculate_volume(file_path, base_z)
+            self.progressBar.show()
+            self.three_d_view.start_volume_analysis(
+                file_path,
+                base_z,
+                on_finished=self._on_volume_finished,
+                on_error=self._handle_controller_error,
+                on_progress=self._handle_progress,
+            )
 
-            if volume is not None:
-                QMessageBox.information(
-                    self, 
-                    "Volume Result", 
-                    f"<b>Reference Z:</b> {base_z:.2f} m<br>"
-                    f"<b>Projected Area:</b> {area:.2f} m²<br>"
-                    f"<b>Total Volume:</b> {volume:.2f} m³"
-                )
+    def _on_volume_finished(self, file_path: str, base_z: float, volume: float, area: float):
+        self.progressBar.hide()
+        self.statusBar().showMessage("Volume calculation completed.", 4000)
+        QMessageBox.information(
+            self,
+            "Volume Result",
+            f"<b>Reference Z:</b> {base_z:.2f} m<br>"
+            f"<b>Projected Area:</b> {area:.2f} m²<br>"
+            f"<b>Total Volume:</b> {volume:.2f} m³",
+        )
 
     def _ask_save_export(self, file_path: str):
         file_name = os.path.basename(file_path)
@@ -302,11 +322,15 @@ class MainWindow(QMainWindow):
             self.controller.save_full_metadata(file_path, save_path)
 
     def _populate_themes_menu(self):
+        self.theme_action_group = QActionGroup(self)
+        self.theme_action_group.setExclusive(True)
         for name in ThemeManager.get_theme_names():
             action = QAction(name, self)
+            action.setCheckable(True)
             action.triggered.connect(
                 lambda checked=False, n=name: self._change_theme(n)
             )
+            self.theme_action_group.addAction(action)
             self.themes_menu.addAction(action)
 
     def _change_theme(self, theme_name: str):
@@ -320,6 +344,7 @@ class MainWindow(QMainWindow):
         self.log_dock.setObjectName("LogDock")
         self.log_text_edit = QPlainTextEdit()
         self.log_text_edit.setReadOnly(True)
+        self.log_text_edit.setMaximumBlockCount(5000)
         self.log_dock.setWidget(self.log_text_edit)
         self.addDockWidget(Qt.BottomDockWidgetArea, self.log_dock)
         self.logger.log_signal.connect(self._append_log)
@@ -336,7 +361,7 @@ class MainWindow(QMainWindow):
             self._on_zoom_to_bbox_requested
         )
         self.data_sources_panel.export_layer_requested.connect(
-            self._on_toolbar_export_layer
+            self._ask_save_export
         )
         self.data_sources_panel.save_pipeline_requested.connect(self._ask_save_pipeline)
         self.data_sources_panel.save_full_metadata_requested.connect(
@@ -472,10 +497,7 @@ class MainWindow(QMainWindow):
             self.map_view.draw_bbox(active_path, bounds)
 
     def _handle_clear_views(self):
-        if self.three_d_view.plotter:
-            self.three_d_view.layer_actors.clear()
-            self.three_d_view.plotter.clear()
-        self.map_view.draw_bbox({})
+        self.three_d_view.clear_scene()
         self.map_view.clear_bbox()
 
     def _handle_export_success(self, message: str):
@@ -488,7 +510,7 @@ class MainWindow(QMainWindow):
         self.logger.error(error_message)
 
     def _handle_controller_info(self, message: str):
-        """Controller'dan gelen bilgi mesajlarını log paneline yazar."""
+        """Append controller informational messages to the Log dock."""
         self.logger.info(message)
 
     def _create_status_bar(self):
@@ -500,6 +522,17 @@ class MainWindow(QMainWindow):
         self.progressBar.setFixedWidth(150)
         self.progressBar.hide()
         self.statusBar().addPermanentWidget(self.progressBar)
+
+        self.btn_cancel_task = QPushButton("Cancel", self.statusBar())
+        self.btn_cancel_task.setToolTip("Cancel active background task")
+        self.btn_cancel_task.clicked.connect(self.controller.cancel_active_tasks)
+        self.btn_cancel_task.hide()
+        self.statusBar().addPermanentWidget(self.btn_cancel_task)
+
+    def _handle_busy_changed(self, is_busy: bool):
+        self.btn_cancel_task.setVisible(is_busy)
+        if not is_busy:
+            self.progressBar.hide()
 
     def _handle_progress(self, value: int):
         is_active = value != 0 and value != 100
@@ -555,14 +588,14 @@ class MainWindow(QMainWindow):
 
             msg = QMessageBox(self)
             msg.setWindowTitle("About")
-            msg.setTextFormat(1)
+            msg.setTextFormat(Qt.RichText)
             msg.setIcon(QMessageBox.Information)
             msg.setText(about_text)
             msg.addButton("Close", QMessageBox.AcceptRole)
             msg.exec_()
 
         except Exception as e:
-            self.logger.error(f"An error occured : {e}")
+            self.logger.error(f"An error occurred: {e}")
 
     def _append_log(self, level: str, message: str):
         char_format = QTextCharFormat()
@@ -583,16 +616,12 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.tab_widget)
 
         self.map_view = GISMapView()
-        self.three_d_view = ThreeDView()
+        self.three_d_view = ThreeDView(task_manager=self.controller.task_manager)
 
         self.three_d_view.status_message_signal.connect(self.statusBar().showMessage)
 
-        self.tab_widget.addTab(
-            self.map_view, QIcon("ui/resources/icons/map_view.png"), "Map View"
-        )
-        self.tab_widget.addTab(
-            self.three_d_view, QIcon("ui/resources/icons/3d_view.png"), "3D View"
-        )
+        self.tab_widget.addTab(self.map_view, get_icon("map_view.png"), "Map View")
+        self.tab_widget.addTab(self.three_d_view, get_icon("3d_view.png"), "3D View")
 
         self.three_d_view.right_click_signal.connect(self._on_view_right_clicked)
 
@@ -655,7 +684,9 @@ class MainWindow(QMainWindow):
 
         if len(layers) < 2:
             self.logger.warning("Not enough layers to merge. Load at least 2 files.")
-            QMessageBox.warning(self, "Uyarı", "Birleştirme işlemi için en az 2 katman yüklenmiş olmalıdır.")
+            QMessageBox.warning(
+                self, "Warning", "At least 2 layers must be loaded to perform a merge."
+            )
             return
 
         dialog = MergeDialog(layers, self)
@@ -712,6 +743,28 @@ class MainWindow(QMainWindow):
         self.settings_manager.load_window_state(self)
 
     def closeEvent(self, event: QCloseEvent):
+        if self.controller.has_unsaved_changes():
+            reply = QMessageBox.question(
+                self,
+                "Unsaved Changes",
+                "Some layers have unsaved pipeline modifications. Exit anyway?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                event.ignore()
+                return
+
+        if hasattr(self, "db_manager_dlg") and self.db_manager_dlg is not None:
+            self.db_manager_dlg.close()
+        if hasattr(self, "crop_dialog") and self.crop_dialog is not None:
+            self.crop_dialog.close()
+
+        ThemeManager.remove_observer(self.three_d_view.on_theme_change)
+        ThemeManager.remove_observer(self.map_view.on_theme_change)
+
+        self.controller.shutdown()
+        self.three_d_view.close_plotter()
         self.settings_manager.save_window_state(self)
         super().closeEvent(event)
 
@@ -739,5 +792,11 @@ class MainWindow(QMainWindow):
         dialog = ContourDialog(min_z, max_z, self)
         if dialog.exec_():
             interval, start_z = dialog.get_params()
-            # İşlemi başlat
-            self.three_d_view.generate_contours(file_path, interval, start_z)
+            self.progressBar.show()
+            self.three_d_view.start_contour_analysis(
+                file_path,
+                interval,
+                start_z,
+                on_progress=self._handle_progress,
+                on_error=self._handle_controller_error,
+            )

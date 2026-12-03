@@ -4,18 +4,54 @@ from PyQt5.QtCore import (
     pyqtSlot,
     QObject,
     pyqtSignal,
+    QTimer,
     QUrl,
-    Qt
+    Qt,
 )
 from PyQt5.QtWidgets import QVBoxLayout, QFrame
 from ui.profile_dialog import ProfileDialog
+from core.logger import get_logger
+from core.paths import get_resource_path
+from core.processing.geometry_worker import (
+    INTERACTIVE_LOD_THRESHOLD,
+    ContourAnalysisWorker,
+    ProfileAnalysisWorker,
+    VolumeAnalysisWorker,
+    build_interactive_lod_mesh,
+    compute_contour_mesh,
+    compute_profile_metrics,
+    compute_volume_metrics,
+)
 from core.render_utils import RenderUtils
 from pyvistaqt import QtInteractor
 from core.enums import Dimensions
 import pyvista as pv
 import numpy as np
 import json
-import os
+import math
+
+_log = get_logger("ui.tab_viewers")
+
+
+def _extract_valid_bounds(bounds: dict):
+    """Validate and convert bounding-box coordinates to finite floats."""
+    if not isinstance(bounds, dict):
+        return None
+    raw = (
+        bounds.get("minx"),
+        bounds.get("miny"),
+        bounds.get("maxx"),
+        bounds.get("maxy"),
+    )
+    if any(v is None for v in raw):
+        return None
+    try:
+        vals = tuple(float(v) for v in raw)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    return vals
 
 
 class MapBridge(QObject):
@@ -42,8 +78,7 @@ class GISMapView(QWebEngineView):
         self.channel.registerObject("handler", self.bridge)
         self.page().setWebChannel(self.channel)
 
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        map_file_path = os.path.join(current_dir, "resources", "map_template.html")
+        map_file_path = str(get_resource_path("map_template.html"))
         map_url = QUrl.fromLocalFile(map_file_path)
         self.setUrl(map_url)
 
@@ -65,36 +100,38 @@ class GISMapView(QWebEngineView):
         if self.map_is_loaded:
             self._apply_map_style(map_style)
 
-    def _apply_map_style(self, style_name):
-        js_command = f"window.setMapTileLayer('{style_name}');"
+    def _apply_map_style(self, style_name: str):
+        js_command = f"window.setMapTileLayer({json.dumps(str(style_name))});"
         self.page().runJavaScript(js_command)
 
     def draw_bbox(self, layer_id: str, bounds: dict):
         if not self.map_is_loaded:
             return
-        minx, miny, maxx, maxy = (
-            bounds.get("minx"),
-            bounds.get("miny"),
-            bounds.get("maxx"),
-            bounds.get("maxy"),
-        )
-        if None in [minx, miny, maxx, maxy]:
+        coords = _extract_valid_bounds(bounds)
+        if coords is None:
             return
-
-        js_command = f"window.drawBBoxJS({json.dumps(layer_id)}, {minx}, {miny}, {maxx}, {maxy});"
+        minx, miny, maxx, maxy = coords
+        js_command = (
+            f"window.drawBBoxJS({json.dumps(str(layer_id))}, "
+            f"{minx!r}, {miny!r}, {maxx!r}, {maxy!r});"
+        )
         self.page().runJavaScript(js_command)
 
     def clear_bbox(self, layer_id: str = None):
         if not self.map_is_loaded:
             return
-        js_id = json.dumps(layer_id) if layer_id else "null"
+        js_id = json.dumps(str(layer_id)) if layer_id else "null"
         js_command = f"window.clearBBoxJS({js_id});"
         self.page().runJavaScript(js_command)
 
     def zoom_only(self, bounds: dict):
         if not self.map_is_loaded:
             return
-        js_command = f"window.zoomOnlyJS({bounds['minx']}, {bounds['miny']}, {bounds['maxx']}, {bounds['maxy']});"
+        coords = _extract_valid_bounds(bounds)
+        if coords is None:
+            return
+        minx, miny, maxx, maxy = coords
+        js_command = f"window.zoomOnlyJS({minx!r}, {miny!r}, {maxx!r}, {maxy!r});"
         self.page().runJavaScript(js_command)
 
 
@@ -103,8 +140,9 @@ class ThreeDView(QFrame):
     right_click_signal = pyqtSignal()
     status_message_signal = pyqtSignal(str, int)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, task_manager=None):
         super().__init__(parent)
+        self.task_manager = task_manager
 
         self.layout = QVBoxLayout()
         self.layout.setContentsMargins(0, 0, 0, 0)
@@ -114,14 +152,25 @@ class ThreeDView(QFrame):
         self.layout.addWidget(self.plotter)
 
         self.layer_actors = {}
+        self.layer_lod_actors = {}
+        self.layer_meshes = {}
+        self.layer_visibility = {}
         self.current_mesh = None
         self.profile_points = []
+        self._lod_active = False
+
+        self._lod_restore_timer = QTimer(self)
+        self._lod_restore_timer.setSingleShot(True)
+        self._lod_restore_timer.setInterval(150)
+        self._lod_restore_timer.timeout.connect(self._restore_full_detail)
 
         self.plotter.set_background("#42535C", top="#BBE2F1")
         self.plotter.camera_position = "iso"
         self.plotter.show_axes()
 
         self.plotter.iren.add_observer("RightButtonPressEvent", self._on_right_click)
+        self.plotter.iren.add_observer("StartInteractionEvent", self._on_interaction_start)
+        self.plotter.iren.add_observer("EndInteractionEvent", self._on_interaction_end)
 
     def render_point_cloud(
         self,
@@ -141,8 +190,10 @@ class ThreeDView(QFrame):
                 point_cloud = point_cloud.delaunay_2d()
                 point_cloud = point_cloud.compute_normals(cell_normals=True, point_normals=True, auto_orient_normals=True)
                 is_surface = True
-            except Exception as e:
-                print(f"Surface generation error: {e}")
+            except Exception as exc:
+                _log.warning("Surface generation failed for %s: %s", file_path, exc)
+
+        self.layer_meshes[file_path] = point_cloud
 
         style_params = self._resolve_style_parameters(point_cloud, data_dict, color_by)
         scalars = style_params["scalars"]
@@ -243,6 +294,8 @@ class ThreeDView(QFrame):
         
         if file_path in self.layer_actors:
             self.plotter.remove_actor(self.layer_actors[file_path])
+        if file_path in self.layer_lod_actors:
+            self.plotter.remove_actor(self.layer_lod_actors.pop(file_path))
 
     def _calculate_robust_clim(self, point_cloud, scalars, rgb, is_categorical):
         if rgb or is_categorical or scalars not in point_cloud.point_data:
@@ -251,9 +304,11 @@ class ThreeDView(QFrame):
         values = point_cloud.point_data[scalars]
         try:
             low, high = np.percentile(values, [2, 98])
-            if low == high: high += 0.001
+            if low == high:
+                high += 0.001
             return [low, high]
-        except:
+        except (ValueError, IndexError, TypeError) as exc:
+            _log.debug("Could not compute percentile clim for %s: %s", scalars, exc)
             return None
 
     def _add_mesh_to_scene(self, file_path, point_cloud, params, clim, reset_view, is_surface=False):
@@ -285,6 +340,28 @@ class ThreeDView(QFrame):
                 clim=clim
             )
             self.layer_actors[file_path] = new_actor
+            self.layer_visibility[file_path] = True
+
+            # Build a lightweight interactive LOD proxy for smooth camera navigation on dense layers.
+            if not is_surface and point_cloud.n_points > INTERACTIVE_LOD_THRESHOLD:
+                lod_mesh = build_interactive_lod_mesh(point_cloud)
+                if lod_mesh is not None:
+                    lod_actor = self.plotter.add_mesh(
+                        lod_mesh,
+                        scalars=params["scalars"],
+                        rgba=params["rgb"],
+                        render_points_as_spheres=False,
+                        point_size=2,
+                        show_edges=False,
+                        lighting=True,
+                        cmap=params["cmap"] if not params["rgb"] else None,
+                        name=f"{file_path}__lod",
+                        categories=bool(params["annotations"]),
+                        show_scalar_bar=False,
+                        clim=clim,
+                    )
+                    lod_actor.SetVisibility(False)
+                    self.layer_lod_actors[file_path] = lod_actor
 
             if params["rgb"]:
                 if hasattr(self.plotter, "clear_scalar_bars"):
@@ -302,7 +379,7 @@ class ThreeDView(QFrame):
             self.plotter.render()
 
         except Exception as e:
-            print(f"Render Error: {e}")
+            _log.exception("3D render error: %s", e)
 
     def toggle_profile_tool(self, enabled: bool):
         self.profile_points = []
@@ -361,32 +438,29 @@ class ThreeDView(QFrame):
         if not self.current_mesh:
             return
 
+        if self.task_manager is not None:
+            self.status_message_signal.emit("Calculating elevation profile...", 0)
+            worker = ProfileAnalysisWorker(self.current_mesh, p1, p2)
+            worker.finished.connect(self._display_profile_result)
+            worker.error.connect(
+                lambda msg: self.status_message_signal.emit(msg, 5000)
+            )
+            self.task_manager.run_worker(worker)
+            return
+
         try:
-            valid_points = []
+            result = compute_profile_metrics(self.current_mesh, p1, p2)
+            self._display_profile_result(result)
+        except Exception as exc:
+            _log.error("Profile calculation error: %s", exc)
 
-            if self.current_mesh.n_cells > 0:
-                bounds = self.current_mesh.bounds
-                z_start = bounds[5] + (bounds[5] - bounds[4]) + 100
-                z_end = bounds[4] - 100
-                steps = 100
-                xs = np.linspace(p1[0], p2[0], steps)
-                ys = np.linspace(p1[1], p2[1], steps)
-                
-                for x, y in zip(xs, ys):
-                    start = [x, y, z_start]
-                    end = [x, y, z_end]
-                    pts, _ = self.current_mesh.ray_trace(start, end)
-                    if len(pts) > 0:
-                        valid_points.append(pts[0])
-            else:
-                steps = 100
-                ts = np.linspace(0, 1, steps)
-                valid_points = p1 + np.outer(ts, p2 - p1)
-                
-            if len(valid_points) < 2:
-                return
+    def _display_profile_result(self, result):
+        if not result:
+            self.status_message_signal.emit("Insufficient points for profile.", 3000)
+            return
 
-            points_array = np.array(valid_points)
+        try:
+            points_array = result["points"]
             draped_line = pv.PolyData(points_array)
             cells = np.full((len(points_array) - 1, 3), 2, dtype=np.int_)
             cells[:, 1] = np.arange(0, len(points_array) - 1, dtype=np.int_)
@@ -394,37 +468,58 @@ class ThreeDView(QFrame):
             draped_line.lines = cells
 
             self.plotter.add_mesh(
-                draped_line, 
-                color="red", 
-                line_width=5, 
+                draped_line,
+                color="red",
+                line_width=5,
                 name="profile_line",
-                render_lines_as_tubes=True
+                render_lines_as_tubes=True,
             )
-            diffs = np.diff(points_array, axis=0)
-            dists = np.linalg.norm(diffs, axis=1)
-            cum_dist = np.insert(np.cumsum(dists), 0, 0)
-            
-            x_data = cum_dist
-            y_data = points_array[:, 2]
+            self.plotter.render()
 
-            p_start = points_array[0]
-            p_end = points_array[-1]
-            dx = p_end[0] - p_start[0]
-            dy = p_end[1] - p_start[1]
-            dz = p_end[2] - p_start[2]
-            
-            dist_2d = np.sqrt(dx**2 + dy**2)
-            dist_3d = np.sqrt(dx**2 + dy**2 + dz**2)
-            
-            slope_rad = np.arctan(dz / dist_2d) if dist_2d != 0 else 0
-            slope_deg = np.degrees(slope_rad)
-            slope_pct = (dz / dist_2d) * 100 if dist_2d != 0 else 0
-
-            dialog = ProfileDialog(dist_2d, dist_3d, slope_deg, slope_pct, x_data, y_data, self)
+            dialog = ProfileDialog(
+                result["dist_2d"],
+                result["dist_3d"],
+                result["slope_deg"],
+                result["slope_pct"],
+                result["x_data"],
+                result["y_data"],
+                self,
+            )
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
             dialog.show()
-            
-        except Exception as e:
-            print(f"Profile Error: {e}")
+            self.status_message_signal.emit("Profile created. Ready for new selection.", 3000)
+        except Exception as exc:
+            _log.error("Failed to display profile result: %s", exc)
+
+    def _on_interaction_start(self, obj, event):
+        if not self.layer_lod_actors:
+            return
+        self._lod_restore_timer.stop()
+        if self._lod_active:
+            return
+        self._lod_active = True
+        for path, lod_actor in self.layer_lod_actors.items():
+            if self.layer_visibility.get(path, True):
+                full_actor = self.layer_actors.get(path)
+                if full_actor is not None:
+                    full_actor.SetVisibility(False)
+                lod_actor.SetVisibility(True)
+
+    def _on_interaction_end(self, obj, event):
+        if self._lod_active:
+            self._lod_restore_timer.start()
+
+    def _restore_full_detail(self):
+        if not self._lod_active:
+            return
+        self._lod_active = False
+        for path, lod_actor in self.layer_lod_actors.items():
+            lod_actor.SetVisibility(False)
+            full_actor = self.layer_actors.get(path)
+            if full_actor is not None:
+                full_actor.SetVisibility(self.layer_visibility.get(path, True))
+        if self.plotter:
+            self.plotter.render()
 
     def zoom_to_mesh(self, file_path: str):
         if hasattr(self, "layer_actors") and file_path in self.layer_actors:
@@ -436,10 +531,20 @@ class ThreeDView(QFrame):
         if self.layer_actors is None or file_path not in self.layer_actors:
             return
 
+        visible = bool(is_visible)
+        self.layer_visibility[file_path] = visible
         actor = self.layer_actors[file_path]
-        if actor:
-            actor.SetVisibility(is_visible)
-            self.plotter.render()
+        lod_actor = self.layer_lod_actors.get(file_path)
+
+        if self._lod_active and lod_actor is not None:
+            actor.SetVisibility(False)
+            lod_actor.SetVisibility(visible)
+        else:
+            if lod_actor is not None:
+                lod_actor.SetVisibility(False)
+            if actor:
+                actor.SetVisibility(visible)
+        self.plotter.render()
 
     def on_theme_change(self, theme):
         colors = theme.three_d_background
@@ -458,7 +563,7 @@ class ThreeDView(QFrame):
 
         if bounds:
             self.plotter.add_box_widget(
-                callback=callback, bounds=bounds, color="orange", 
+                callback=callback, bounds=bounds, color="orange",
                 rotation_enabled=False
             )
 
@@ -466,95 +571,152 @@ class ThreeDView(QFrame):
         if self.plotter:
             self.plotter.clear_box_widgets()
 
-    def resizeEvent(self, event):
+    def clear_scene(self):
+        """Remove all actors, LOD proxies, and cached meshes from the 3D viewport."""
+        self._lod_restore_timer.stop()
+        self._lod_active = False
+        self.layer_actors.clear()
+        self.layer_lod_actors.clear()
+        self.layer_meshes.clear()
+        self.layer_visibility.clear()
+        self.current_mesh = None
         if self.plotter:
-            self.plotter.setUpdatesEnabled(False)
+            self.plotter.clear()
 
-        super().resizeEvent(event)
+    def close_plotter(self):
+        """Release VTK/OpenGL resources deterministically on application exit."""
+        self._lod_restore_timer.stop()
+        if self.plotter:
+            try:
+                self.plotter.close()
+            except Exception as exc:
+                _log.warning("Error closing 3D plotter: %s", exc)
 
     def remove_layer_actor(self, file_path: str):
         if file_path in self.layer_actors:
-            self.plotter.remove_actor(self.layer_actors[file_path])
-            del self.layer_actors[file_path]
-            self.plotter.render()
+            self.plotter.remove_actor(self.layer_actors.pop(file_path))
+        if file_path in self.layer_lod_actors:
+            self.plotter.remove_actor(self.layer_lod_actors.pop(file_path))
+        self.layer_visibility.pop(file_path, None)
+        self.layer_meshes.pop(file_path, None)
+        if not self.layer_meshes:
+            self.current_mesh = None
+        self.plotter.render()
 
     def _on_right_click(self, obj, event):
         self.right_click_signal.emit()
 
     def get_layer_bounds(self, file_path):
-        """Seçili katmanın sınırlarını (min/max x,y,z) döndürür."""
+        """Return (minx, maxx, miny, maxy, minz, maxz) bounds for the given layer."""
         if file_path in self.layer_actors:
             return self.layer_actors[file_path].GetBounds()
         return None
 
+    def start_volume_analysis(
+        self, file_path, base_z, on_finished, on_error=None, on_progress=None
+    ):
+        """Run volume/area computation asynchronously via TaskManager when available."""
+        target_mesh = self.layer_meshes.get(file_path, self.current_mesh)
+        if not target_mesh:
+            if on_error:
+                on_error("No 3D mesh available for volume analysis.")
+            return
+
+        if self.task_manager is not None:
+            self.status_message_signal.emit("Calculating volume in background...", 0)
+            worker = VolumeAnalysisWorker(file_path, target_mesh, base_z)
+            worker.finished.connect(on_finished)
+            if on_error:
+                worker.error.connect(on_error)
+            if on_progress:
+                worker.progress.connect(on_progress)
+            self.task_manager.run_worker(worker)
+            return
+
+        volume, area = self.calculate_volume(file_path, base_z)
+        if volume is not None:
+            on_finished(file_path, float(base_z), volume, area)
+        elif on_error:
+            on_error("Volume calculation failed.")
+
     def calculate_volume(self, file_path, base_z):
-        """Seçili mesh ile verilen taban kotu arasındaki hacmi hesaplar."""
-        if not self.current_mesh:
+        """Compute cut/fill volume and surface area relative to base_z for the given layer."""
+        target_mesh = self.layer_meshes.get(file_path, self.current_mesh)
+        if not target_mesh:
             return None, None
 
         try:
-            target_mesh = self.current_mesh
-            if target_mesh.n_cells == 0:
-                target_mesh = target_mesh.delaunay_2d()
-            
-            sized = target_mesh.compute_cell_sizes()
-            cell_areas = sized.cell_data["Area"]
-            
-            centers = target_mesh.cell_centers().points
-            avg_z = centers[:, 2]
-            volumes = (avg_z - base_z) * cell_areas
-            
-            total_volume = np.sum(volumes)
-            total_area = np.sum(cell_areas)
-            
-            return total_volume, total_area
-
-        except Exception as e:
-            print(f"Volume Error: {e}")
+            return compute_volume_metrics(target_mesh, base_z)
+        except Exception as exc:
+            _log.error("Volume calculation error for %s: %s", file_path, exc)
             return None, None
-        
+
+    def start_contour_analysis(
+        self, file_path, interval, start_z, on_progress=None, on_error=None
+    ):
+        """Generate contour lines asynchronously via TaskManager when available."""
+        target_mesh = self.layer_meshes.get(file_path, self.current_mesh)
+        if not target_mesh:
+            return
+
+        if interval <= 0:
+            self.status_message_signal.emit("Contour interval must be positive.", 3000)
+            return
+
+        if self.task_manager is not None:
+            self.status_message_signal.emit("Generating contour lines in background...", 0)
+            worker = ContourAnalysisWorker(file_path, target_mesh, interval, start_z)
+            worker.finished.connect(self.apply_contours)
+            worker.error.connect(
+                on_error
+                if on_error
+                else (lambda msg: self.status_message_signal.emit(msg, 5000))
+            )
+            if on_progress:
+                worker.progress.connect(on_progress)
+            self.task_manager.run_worker(worker)
+            return
+
+        self.generate_contours(file_path, interval, start_z)
+
+    def apply_contours(self, file_path, contours, level_count: int):
+        """Render precomputed contour PolyData onto the 3D scene."""
+        if contours is None or level_count == 0:
+            self.status_message_signal.emit("No contour levels within elevation range.", 3000)
+            return
+
+        contour_actor_name = f"{file_path}_contours"
+        self.plotter.remove_actor(contour_actor_name)
+        from core.themes.manager import ThemeManager
+
+        active_theme = ThemeManager.get_current_theme()
+        contour_color = (
+            active_theme.resolved_palette().get("contour_color", "#ffffff")
+            if active_theme is not None
+            else "#ffffff"
+        )
+        self.plotter.add_mesh(
+            contours,
+            color=contour_color,
+            line_width=2,
+            name=contour_actor_name,
+            render_lines_as_tubes=True,
+        )
+        self.status_message_signal.emit(f"Generated {level_count} contour lines.", 3000)
+        self.plotter.render()
+
     def generate_contours(self, file_path, interval, start_z):
-        """Seçili katman üzerinde eş yükselti eğrileri oluşturur."""
-        if not self.current_mesh:
+        """Generate contour lines on the specified layer."""
+        target_mesh = self.layer_meshes.get(file_path, self.current_mesh)
+        if not target_mesh:
+            return
+
+        if interval <= 0:
+            self.status_message_signal.emit("Contour interval must be positive.", 3000)
             return
 
         try:
-            # 1. Mesh Hazırlığı (Nokta ise Yüzey yap)
-            target_mesh = self.current_mesh
-            if target_mesh.n_cells == 0:
-                print("Generating temporary surface for contours...")
-                target_mesh = target_mesh.delaunay_2d()
-
-            # 2. Kotları Hesapla (Range)
-            z_min, z_max = target_mesh.bounds[4], target_mesh.bounds[5]
-            
-            # Kullanıcının verdiği start_z'den başla, tepeye kadar interval ile git
-            # np.arange(başlangıç, bitiş, adım)
-            iso_values = np.arange(start_z, z_max, interval)
-            
-            if len(iso_values) == 0:
-                print("No contour levels within range.")
-                return
-
-            # 3. Eğrileri Oluştur (Contour Filter)
-            contours = target_mesh.contour(isosurfaces=iso_values, scalars="Elevation")
-            
-            # 4. Sahneye Ekle
-            # Mevcut contours varsa sil (Temiz çalışalım)
-            contour_actor_name = f"{file_path}_contours"
-            self.plotter.remove_actor(contour_actor_name)
-            
-            self.plotter.add_mesh(
-                contours,
-                color="white",       # Çizgiler beyaz olsun (koyu temada iyi durur)
-                line_width=2,        # Çizgi kalınlığı
-                name=contour_actor_name,
-                render_lines_as_tubes=True # Daha belirgin olması için
-            )
-            
-            # Bilgi ver (Status bar için sinyal gönderiyoruz)
-            self.status_message_signal.emit(f"Generated {len(iso_values)} contour lines.", 3000)
-            self.plotter.render()
-            
-        except Exception as e:
-            print(f"Contour Error: {e}")
+            contours, level_count = compute_contour_mesh(target_mesh, interval, start_z)
+            self.apply_contours(file_path, contours, level_count)
+        except Exception as exc:
+            _log.error("Contour generation error for %s: %s", file_path, exc)

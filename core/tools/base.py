@@ -1,31 +1,25 @@
+"""Abstract base contract for PDAL toolbox tools."""
+
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
-from typing import Dict, Any
+from typing import Any, ClassVar, Dict, List, Union
+
 
 class BaseTool(ABC):
-    
-    @property
-    @abstractmethod
-    def name(self) -> str:
-        pass
+    """Base contract implemented by all registered processing tools."""
 
-    @property
-    @abstractmethod
-    def group(self) -> str:
-        pass
-
-    @property
-    @abstractmethod
-    def description(self) -> str:
-        return "No description available for this tool."
-    
-    @property
-    @abstractmethod
-    def supports_batch(self) -> bool:
-        return True
+    name: ClassVar[str]
+    group: ClassVar[str]
+    description: ClassVar[str] = "No description available for this tool."
+    supports_batch: ClassVar[bool] = True
 
     @abstractmethod
     def get_default_params(self) -> Dict[str, Any]:
-        pass
+        """Return default parameter definitions for the tool dialog."""
 
-    def build_config(self, params:Dict[str, Any]) -> Dict[str, Any]:
-        pass
+    @abstractmethod
+    def build_config(
+        self, params: Dict[str, Any]
+    ) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
+        """Build one or more PDAL pipeline stage dictionaries from user parameters."""

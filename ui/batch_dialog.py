@@ -19,8 +19,8 @@ from PyQt5.QtWidgets import (
 )
 from core.pipeline_builder import PipelineBuilder
 from ui.filter_dialog import FilterParamsDialog
+from ui.icon_provider import get_icon
 from core.tools.registry import ToolRegistry
-from PyQt5.QtGui import QIcon
 from PyQt5.QtCore import Qt, QSize
 
 
@@ -88,10 +88,10 @@ class PresetSelectionDialog(QDialog):
         layout.addWidget(self.table)
         btn_layout = QHBoxLayout()
         btn_delete = QPushButton("Delete")
-        btn_delete.setIcon(QIcon("ui/resources/icons/remove.png"))
+        btn_delete.setIcon(get_icon("remove.png"))
         btn_delete.clicked.connect(self._on_delete)
         btn_load = QPushButton("Load")
-        btn_load.setIcon(QIcon("ui/resources/icons/open.png"))
+        btn_load.setIcon(get_icon("open.png"))
         btn_load.clicked.connect(self._on_load)
         btn_layout.addWidget(btn_delete)
         btn_layout.addStretch()
@@ -149,11 +149,11 @@ class BatchProcessDialog(QDialog):
         toolbar_layout.setSpacing(8)
 
         btn_load = self._create_icon_button(
-            "Load Preset", QIcon("ui/resources/icons/open.png"), self._on_load_preset
+            "Load Preset", get_icon("open.png"), self._on_load_preset
         )
 
         btn_save = self._create_icon_button(
-            "Save Preset", QIcon("ui/resources/icons/save.png"), self._on_save_preset
+            "Save Preset", get_icon("save.png"), self._on_save_preset
         )
 
         toolbar_layout.addWidget(btn_load)
@@ -162,15 +162,15 @@ class BatchProcessDialog(QDialog):
         self._add_separator(toolbar_layout)
 
         btn_up = self._create_icon_button(
-            "Move Up", QIcon("ui/resources/icons/up.png"), self._move_up
+            "Move Up", get_icon("up.png"), self._move_up
         )
 
         btn_down = self._create_icon_button(
-            "Move Down", QIcon("ui/resources/icons/down.png"), self._move_down
+            "Move Down", get_icon("down.png"), self._move_down
         )
 
         btn_remove = self._create_icon_button(
-            "Remove Selected", QIcon("ui/resources/icons/remove.png"), self._remove_item
+            "Remove Selected", get_icon("remove.png"), self._remove_item
         )
 
         toolbar_layout.addWidget(btn_up)
@@ -178,7 +178,7 @@ class BatchProcessDialog(QDialog):
         toolbar_layout.addWidget(btn_remove)
 
         btn_run = self._create_icon_button(
-            "Run Batch", QIcon("ui/resources/icons/run.png"), self.accept
+            "Run Batch", get_icon("run.png"), self.accept
         )
 
         toolbar_layout.addWidget(btn_run)
@@ -214,7 +214,7 @@ class BatchProcessDialog(QDialog):
 
         btn_add = self._create_icon_button(
             "Add Tool to Queue",
-            QIcon("ui/resources/icons/add.png"),
+            get_icon("add.png"),
             self._on_add_tool_clicked,
         )
 
@@ -228,42 +228,19 @@ class BatchProcessDialog(QDialog):
         layout.addLayout(tool_select_layout)
         layout.addWidget(QLabel("Execution Queue:"))
         self.list_widget = QListWidget()
-        self.list_widget.setStyleSheet(
-            """
-            QListWidget::item { 
-                padding: 5px; 
-                border-bottom: 1px solid #eee; 
-            }
-        """
-        )
+        self.list_widget.setAlternatingRowColors(True)
+        self.list_widget.setAccessibleName("Batch Execution Queue")
         layout.addWidget(self.list_widget)
 
     def _create_icon_button(self, tooltip, icon, slot):
         btn = QPushButton()
         btn.setIcon(icon)
         btn.setToolTip(tooltip)
+        btn.setAccessibleName(tooltip)
         btn.setFixedSize(36, 36)
         btn.setIconSize(QSize(20, 20))
         btn.clicked.connect(slot)
-
-        btn.setStyleSheet(
-            """
-            QPushButton {
-                background-color: transparent;
-                border: none;
-                padding: 0px;
-                margin: 0px;
-            }
-            QPushButton:hover {
-                background-color: transparent;
-            }
-            QPushButton:pressed {
-                padding-left: 1px;
-                padding-top: 1px;
-            }
-        """
-        )
-
+        btn.setFlat(True)
         return btn
 
     def _add_separator(self, layout):
@@ -334,9 +311,7 @@ class BatchProcessDialog(QDialog):
             )
 
     def _on_load_preset(self):
-        while True:
-            presets = self.controller.io_controller.get_batch_presets_from_db()
-
+        def _show_presets(presets):
             if not presets:
                 QMessageBox.information(
                     self, "Info", "No saved presets found in database."
@@ -348,18 +323,18 @@ class BatchProcessDialog(QDialog):
 
             if result == QDialog.Accepted and dialog.selected_preset:
                 self._load_configuration(dialog.selected_preset["config"])
-                return
-
             elif dialog.delete_requested:
                 self.controller.io_controller.delete_batch_preset(
-                    dialog.delete_requested
+                    dialog.delete_requested,
+                    on_done=lambda _ok: self._on_load_preset(),
                 )
-                continue
 
-            else:
-                return
+        self.controller.io_controller.get_batch_presets_from_db_async(_show_presets)
 
     def _load_configuration(self, config_data):
+        from core.logger import get_logger
+
+        log = get_logger("ui.batch_dialog")
         self.queued_stages.clear()
         self.list_widget.clear()
 
@@ -370,9 +345,17 @@ class BatchProcessDialog(QDialog):
             if stage:
                 self.queued_stages.append(stage)
             else:
-                print(f"Warning: Could not restore tool '{tool_name}'")
+                log.warning("Could not restore tool '%s' from batch configuration.", tool_name)
 
         self._update_list()
+
+    def accept(self):
+        if not self.queued_stages:
+            QMessageBox.warning(
+                self, "Empty Queue", "Add at least one processing stage before running."
+            )
+            return
+        super().accept()
 
     def get_pipeline_stages(self):
         return self.queued_stages

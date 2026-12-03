@@ -1,17 +1,22 @@
+"""Dialog for configuring DEM/DSM GeoTIFF raster generation."""
+
+from __future__ import annotations
+
 from PyQt5.QtWidgets import (
-    QDialog,
-    QVBoxLayout,
-    QFormLayout,
-    QDoubleSpinBox,
     QComboBox,
-    QLineEdit,
-    QToolButton,
+    QDialog,
     QDialogButtonBox,
-    QHBoxLayout,
+    QDoubleSpinBox,
     QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLineEdit,
     QMessageBox,
+    QToolButton,
+    QVBoxLayout,
 )
-from PyQt5.QtGui import QIcon
+
+from ui.icon_provider import get_icon
 
 
 class ModelDialog(QDialog):
@@ -19,6 +24,7 @@ class ModelDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Generate Elevation Model")
+        self.setWindowIcon(get_icon("layers.png"))
         self.resize(400, 180)
         self.result_params = {}
         self._setup_ui()
@@ -29,25 +35,31 @@ class ModelDialog(QDialog):
 
         form = QFormLayout()
         form.setSpacing(10)
+
         self.sb_resolution = QDoubleSpinBox()
         self.sb_resolution.setRange(0.01, 1000.0)
         self.sb_resolution.setValue(1.0)
         self.sb_resolution.setSuffix(" m")
         self.sb_resolution.setToolTip("Size of each pixel in the output raster.")
         form.addRow("Grid Resolution:", self.sb_resolution)
+
         self.cb_type = QComboBox()
         self.cb_type.addItems(["max", "min", "mean", "idw", "count", "stdev"])
         self.cb_type.setToolTip("Select 'max' for DSM, 'min' for DTM.")
         form.addRow("Algorithm:", self.cb_type)
+
         file_layout = QHBoxLayout()
         self.le_output = QLineEdit()
         self.le_output.setPlaceholderText("Select output file (*.tif)...")
 
         self.btn_browse = QToolButton()
-        try:
-            self.btn_browse.setIcon(QIcon("ui/resources/icons/open.png"))
-        except:
+        open_icon = get_icon("open.png")
+        if not open_icon.isNull():
+            self.btn_browse.setIcon(open_icon)
+        else:
             self.btn_browse.setText("...")
+        self.btn_browse.setAccessibleName("Browse Output GeoTIFF")
+        self.btn_browse.setToolTip("Choose output GeoTIFF file path")
         self.btn_browse.clicked.connect(self._browse_file)
 
         file_layout.addWidget(self.le_output)
@@ -71,14 +83,15 @@ class ModelDialog(QDialog):
             self.le_output.setText(path)
 
     def _on_accept(self):
-        if not self.le_output.text():
+        output_path = self.le_output.text().strip()
+        if not output_path:
             QMessageBox.warning(self, "Missing Input", "Please specify an output file.")
             return
 
         self.result_params = {
             "resolution": self.sb_resolution.value(),
             "output_type": self.cb_type.currentText(),
-            "filename": self.le_output.text(),
+            "filename": output_path,
         }
         self.accept()
 

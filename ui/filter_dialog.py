@@ -1,22 +1,25 @@
-from PyQt5.QtWidgets import (
-    QDialog,
-    QVBoxLayout,
-    QHBoxLayout,
-    QFormLayout,
-    QDialogButtonBox,
-    QLabel,
-    QSpinBox,
-    QDoubleSpinBox,
-    QLineEdit,
-    QCheckBox,
-    QGroupBox,
-    QFrame,
-    QMessageBox,
-    QComboBox,
-)
-from core.tools.registry import ToolRegistry
+from typing import Any, Dict
+
 from PyQt5.QtCore import Qt
-from typing import Dict, Any, List
+from PyQt5.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QSpinBox,
+    QVBoxLayout,
+)
+
+from core.paths import get_icon_path
+from core.tools.registry import ToolRegistry
 
 
 class FilterParamsDialog(QDialog):
@@ -24,8 +27,9 @@ class FilterParamsDialog(QDialog):
     def __init__(self, tool_name: str, parent=None):
         super().__init__(parent)
         self.tool_name = tool_name
-        self.result_params = {}
-        self._widgets = {}
+        self.result_params: Dict[str, Any] = {}
+        self._widgets: Dict[str, Any] = {}
+        self.is_valid = False
 
         try:
             self.tool_cls = ToolRegistry.get_tool(tool_name)
@@ -34,15 +38,20 @@ class FilterParamsDialog(QDialog):
             QMessageBox.critical(
                 self, "Error", f"Tool definition not found: {tool_name}"
             )
-            self.reject()
             return
 
+        self.is_valid = True
         self.default_params = self.tool_instance.get_default_params()
         self.description_text = self.tool_instance.description
 
         self.setWindowTitle(f"Configure {self.tool_cls.name}")
         self.setMinimumWidth(450)
         self._setup_ui()
+
+    def exec_(self):
+        if not self.is_valid:
+            return QDialog.Rejected
+        return super().exec_()
 
     def _setup_ui(self):
         main_layout = QVBoxLayout()
@@ -54,10 +63,10 @@ class FilterParamsDialog(QDialog):
         title_content_layout = QVBoxLayout()
 
         title_label = QLabel(self.tool_cls.name)
-        title_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #2c3e50;")
+        title_label.setProperty("role", "title")
 
         desc_label = QLabel(self.description_text)
-        desc_label.setStyleSheet("color: #7f8c8d; font-size: 12px;")
+        desc_label.setProperty("role", "subtitle")
         desc_label.setWordWrap(True)
 
         title_content_layout.addWidget(title_label)
@@ -68,7 +77,7 @@ class FilterParamsDialog(QDialog):
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
         line.setFrameShadow(QFrame.Sunken)
-        line.setStyleSheet("background-color: #e0e0e0;")
+        line.setProperty("role", "divider")
         main_layout.addWidget(line)
 
         param_group = QGroupBox("Parameters")
@@ -80,7 +89,7 @@ class FilterParamsDialog(QDialog):
         for key, value in self.default_params.items():
             label_text = key.replace("_", " ").title()
             label_widget = QLabel(label_text)
-            label_widget.setStyleSheet("font-weight: 500;")
+            label_widget.setProperty("role", "form-label")
 
             widget = self._create_widget_for_value(value)
             self._widgets[key] = widget
@@ -121,23 +130,14 @@ class FilterParamsDialog(QDialog):
             
         elif isinstance(value, list):
             widget = QComboBox()
-            widget.setStyleSheet("""
-                QComboBox {
-                    border: 1px solid #dcdcdc;
-                    border-radius: 3px;
-                    padding: 3px;
-                    background-color: #f8f9fa; 
-                    min-height: 20px;
-                }
-                QComboBox::drop-down {
-                    border: 0px; /* Ok işaretinin olduğu yeri ayırma */
-                }
-                QComboBox::down-arrow {
-                    image: url(ui/resources/icons/down.png);
+            down_icon = get_icon_path("down.png").as_posix()
+            widget.setStyleSheet(f"""
+                QComboBox::down-arrow {{
+                    image: url({down_icon});
                     width: 10px;
                     height: 10px;
                     margin-right: 5px;
-                }
+                }}
             """)
             for item in value:
                 widget.addItem(str(item))

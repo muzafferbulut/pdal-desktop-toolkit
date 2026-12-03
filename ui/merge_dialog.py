@@ -1,20 +1,21 @@
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QDialog,
-    QVBoxLayout,
-    QListWidget,
     QDialogButtonBox,
+    QLabel,
+    QLineEdit,
+    QListWidget,
     QListWidgetItem,
     QMessageBox,
-    QLabel,
-    QLineEdit
+    QVBoxLayout,
 )
-from PyQt5.QtCore import Qt
+
 
 class MergeDialog(QDialog):
 
     def __init__(self, available_layers, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Katmanları Birleştir")
+        self.setWindowTitle("Merge Layers")
         self.resize(400, 500)
         self.available_layers = available_layers
         self.selected_files = []
@@ -24,7 +25,7 @@ class MergeDialog(QDialog):
         layout = QVBoxLayout()
         self.setLayout(layout)
 
-        layout.addWidget(QLabel("Birleştirilecek katmanları seçin (Ctrl+Tık ile çoklu):"))
+        layout.addWidget(QLabel("Select layers to merge (Ctrl+Click for multiple):"))
 
         self.list_widget = QListWidget()
         self.list_widget.setSelectionMode(QListWidget.MultiSelection)
@@ -32,11 +33,12 @@ class MergeDialog(QDialog):
         for path, name in self.available_layers.items():
             item = QListWidgetItem(name)
             item.setData(Qt.UserRole, path)
+            item.setToolTip(str(path))
             self.list_widget.addItem(item)
 
         layout.addWidget(self.list_widget)
-        
-        layout.addWidget(QLabel("Yeni Katman Adı:"))
+
+        layout.addWidget(QLabel("New Layer Name:"))
         self.name_input = QLineEdit("Merged_Point_Cloud")
         layout.addWidget(self.name_input)
 
@@ -45,28 +47,30 @@ class MergeDialog(QDialog):
         )
         self.button_box.accepted.connect(self._on_accept)
         self.button_box.rejected.connect(self.reject)
-        self.button_box.button(QDialogButtonBox.Ok).setText("Birleştir")
+        self.button_box.button(QDialogButtonBox.Ok).setText("Merge")
         layout.addWidget(self.button_box)
 
     def _on_accept(self):
-        self.selected_files = []
-        for item in self.list_widget.selectedItems():
-            self.selected_files.append(item.data(Qt.UserRole))
+        self.selected_files = [
+            item.data(Qt.UserRole) for item in self.list_widget.selectedItems()
+        ]
 
         if len(self.selected_files) < 2:
             QMessageBox.warning(
-                self, "Uyarı", "Lütfen birleştirmek için en az 2 katman seçin."
+                self, "Warning", "Please select at least 2 layers to merge."
             )
             return
-            
+
         if not self.name_input.text().strip():
-             QMessageBox.warning(self, "Uyarı", "Lütfen yeni katman için bir isim girin.")
-             return
+            QMessageBox.warning(
+                self, "Warning", "Please enter a name for the merged layer."
+            )
+            return
 
         self.accept()
 
     def get_files(self):
         return self.selected_files
-    
+
     def get_output_name(self):
         return self.name_input.text().strip()
