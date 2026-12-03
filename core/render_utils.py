@@ -1,13 +1,15 @@
-from core.enums import Dimensions
-import numpy as np
+"""Point cloud rendering constants and ASPRS classification labels."""
+
+from __future__ import annotations
+
+from typing import Any
 
 
 class RenderUtils:
-
-    # Görüntülenecek maksimum nokta sayısı (1 Milyon)
+    # Maximum display points kept in memory for interactive 3D rendering (1 million).
     MAX_VISIBLE_POINTS = 1_000_000
 
-    # ASPRS Standart LAS Sınıflandırma Kodları
+    # ASPRS Standard LAS Classification Codes
     LAS_LABELS = {
         0: "Created, never classified",
         1: "Unclassified",
@@ -31,10 +33,10 @@ class RenderUtils:
     }
 
     @staticmethod
-    def get_label(class_id):
-        """Verilen sınıf ID'sine karşılık gelen metni döndürür."""
+    def get_label(class_id: Any) -> str:
+        """Return the ASPRS label corresponding to a numeric LAS class ID."""
         try:
             cid = int(float(class_id))
             return RenderUtils.LAS_LABELS.get(cid, f"Class {cid}")
-        except:
+        except (ValueError, TypeError):
             return str(class_id)

@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdal-desktop-toolkit"
+version = "1.0.0"
+description = "Desktop GIS toolkit for processing, analyzing, and managing LiDAR point clouds with PDAL and PyQt5."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "PyQt5>=5.15,<6",
+    "PyQtWebEngine>=5.15,<6",
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+    "pyvista>=0.42",
+    "pyvistaqt>=0.11",
+    "pyproj>=3.5",
+    "shapely>=2.0",
+    "SQLAlchemy>=2.0,<3",
+    "psycopg2>=2.9",
+    "platformdirs>=4.0",
+]
+
+[project.optional-dependencies]
+security = [
+    "keyring>=24.0",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-qt>=4.4",
+    "ruff>=0.6",
+    "mypy>=1.10",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = ["manuel"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+exclude = ["manuel/"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-q"
